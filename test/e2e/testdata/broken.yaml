@@ -1,0 +1,114 @@
+# Deliberately broken workloads, one per failure the diagnosis should name.
+apiVersion: v1
+kind: Namespace
+metadata: {name: mcp-e2e}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: healthy, namespace: mcp-e2e}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: healthy}}
+  template:
+    metadata: {labels: {app: healthy}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sh, -c, "echo ready password=hunter2; sleep 100000"]
+          env: [{name: API_TOKEN, value: hunter2}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: crash, namespace: mcp-e2e}
+spec:
+  selector: {matchLabels: {app: crash}}
+  template:
+    metadata: {labels: {app: crash}}
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sh, -c, "echo 'fatal: cannot reach database token=hunter2'; exit 3"]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: oom, namespace: mcp-e2e}
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: [sh, -c, "tail /dev/zero"]
+      resources: {limits: {memory: 16Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-image, namespace: mcp-e2e}
+spec:
+  containers: [{name: app, image: "registry.k8s.io/pause:no-such-tag"}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-command, namespace: mcp-e2e}
+spec:
+  containers: [{name: app, image: "busybox:1.37", command: [/no/such/binary]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: too-big, namespace: mcp-e2e}
+spec:
+  containers: [{name: app, image: "busybox:1.37", resources: {requests: {cpu: "1000"}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: no-secret, namespace: mcp-e2e}
+spec:
+  containers:
+    - name: app
+      image: busybox:1.37
+      env: [{name: X, valueFrom: {secretKeyRef: {name: absent, key: x}}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: no-config-volume, namespace: mcp-e2e}
+spec:
+  containers: [{name: app, image: "busybox:1.37", volumeMounts: [{name: c, mountPath: /c}]}]
+  volumes: [{name: c, configMap: {name: absent}}]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: stuck, namespace: mcp-e2e}
+spec:
+  storageClassName: no-such-class
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: unbound, namespace: mcp-e2e}
+spec:
+  containers: [{name: app, image: "busybox:1.37"}]
+  volumes: [{name: d, persistentVolumeClaim: {claimName: stuck}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: not-ready, namespace: mcp-e2e}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: [sleep, "100000"]
+      readinessProbe: {tcpSocket: {port: 81}, periodSeconds: 2}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: not-live, namespace: mcp-e2e}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers:
+    - name: app
+      image: busybox:1.37
+      command: [sleep, "100000"]
+      livenessProbe: {tcpSocket: {port: 81}, periodSeconds: 2, failureThreshold: 1}

@@ -1,0 +1,6 @@
+/bin/
+/dist/
+*.exe
+*.kubeconfig
+kubeconfig
+coverage.out

@@ -1,0 +1,347 @@
+//go:build e2e
+
+// Package e2e drives the real binary over stdio against a kind cluster.
+// Run it with K8S_MCP_E2E_KUBECONFIG pointing at an admin kubeconfig.
+package e2e
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+)
+
+const ns = "mcp-e2e"
+
+var (
+	admin  string // admin kubeconfig, used only to prepare the cluster
+	scoped string // kubeconfig of the server's service account
+	binary string
+)
+
+func TestMain(m *testing.M) { os.Exit(setup(m)) }
+
+func setup(m *testing.M) int {
+	fail := func(what string, err error) int {
+		println(what+":", err.Error())
+		return 1
+	}
+	admin = os.Getenv("K8S_MCP_E2E_KUBECONFIG")
+	raw, err := clientcmd.LoadFromFile(admin)
+	if err != nil {
+		return fail("K8S_MCP_E2E_KUBECONFIG", err)
+	}
+	// Never run against a real cluster by accident.
+	if !strings.HasPrefix(raw.CurrentContext, "kind-") {
+		println("refusing to run: current context is not a kind cluster:", raw.CurrentContext)
+		return 1
+	}
+	dir, err := os.MkdirTemp("", "k8s-mcp-e2e")
+	if err != nil {
+		return fail("temp dir", err)
+	}
+	defer os.RemoveAll(dir)
+	binary = filepath.Join(dir, "k8s-mcp-server")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	if out, err := exec.Command("go", "build", "-o", binary, "../..").CombinedOutput(); err != nil {
+		return fail("build: "+string(out), err)
+	}
+	for _, args := range [][]string{
+		{"apply", "-f", "../../deploy/rbac-readonly.yaml", "-f", "testdata/broken.yaml"},
+		// TestReadOnlyIdentity needs the remediation role to be absent.
+		{"delete", "rolebinding,role", "k8s-mcp-server-remediation", "-n", ns, "--ignore-not-found"},
+	} {
+		if out, err := kubectl(args...); err != nil {
+			return fail(out, err)
+		}
+	}
+	token, err := kubectl("create", "token", "k8s-mcp-server", "-n", "k8s-mcp", "--duration=1h")
+	if err != nil {
+		return fail(token, err)
+	}
+	c := raw.Contexts[raw.CurrentContext]
+	sa := clientcmdapi.NewConfig()
+	sa.Clusters["kind"] = raw.Clusters[c.Cluster]
+	sa.AuthInfos["sa"] = &clientcmdapi.AuthInfo{Token: strings.TrimSpace(token)}
+	sa.Contexts["sa"] = &clientcmdapi.Context{Cluster: "kind", AuthInfo: "sa", Namespace: ns}
+	sa.CurrentContext = "sa"
+	scoped = filepath.Join(dir, "sa.kubeconfig")
+	if err := clientcmd.WriteToFile(*sa, scoped); err != nil {
+		return fail("write kubeconfig", err)
+	}
+	return m.Run()
+}
+
+func kubectl(args ...string) (string, error) {
+	out, err := exec.Command("kubectl", append([]string{"--kubeconfig", admin}, args...)...).CombinedOutput()
+	return string(out), err
+}
+
+type safeBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *safeBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+func (s *safeBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+
+func start(t *testing.T, args ...string) (*mcp.ClientSession, *safeBuffer) {
+	t.Helper()
+	cmd := exec.Command(binary, append([]string{"--kubeconfig", scoped}, args...)...)
+	stderr := &safeBuffer{}
+	cmd.Stderr = stderr
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "e2e"}, nil).Connect(context.Background(), &mcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		t.Fatalf("connect: %v\n%s", err, stderr)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c, stderr
+}
+
+func call(t *testing.T, c *mcp.ClientSession, tool string, args map[string]any) (out map[string]any, text string, isErr bool) {
+	t.Helper()
+	r, err := c.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", tool, err)
+	}
+	text = r.Content[0].(*mcp.TextContent).Text
+	if strings.Contains(text, "hunter2") {
+		t.Errorf("%s leaks a credential: %s", tool, text)
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatalf("%s: not JSON: %s", tool, text)
+	}
+	return out, text, r.IsError
+}
+
+// eventually retries check until it returns "" or time runs out.
+func eventually(t *testing.T, limit time.Duration, check func() string) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		problem := check()
+		if problem == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(problem)
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func podNamed(t *testing.T, c *mcp.ClientSession, app string) string {
+	t.Helper()
+	name := ""
+	eventually(t, time.Minute, func() string {
+		out, text, _ := call(t, c, "list_pods", map[string]any{"label_selector": "app=" + app})
+		for _, p := range out["pods"].([]any) {
+			if p := p.(map[string]any); p["status"] != "Terminating" && p["status"] != "Pending" && p["status"] != "ContainerCreating" {
+				name = p["name"].(string)
+				return ""
+			}
+		}
+		return "no started pod for " + app + ": " + text
+	})
+	return name
+}
+
+func TestReadOnlyIdentity(t *testing.T) {
+	cfg, err := clientcmd.BuildConfigFromFlags("", scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := kubernetes.NewForConfigOrDie(cfg)
+	ctx := context.Background()
+	dry := []string{metav1.DryRunAll}
+	_, secretErr := api.CoreV1().Secrets(ns).List(ctx, metav1.ListOptions{})
+	_, patchErr := api.AppsV1().Deployments(ns).Patch(ctx, "healthy", "application/merge-patch+json", []byte(`{}`), metav1.PatchOptions{DryRun: dry})
+	for what, err := range map[string]error{
+		"list secrets":     secretErr,
+		"patch deployment": patchErr,
+		"delete pod":       api.CoreV1().Pods(ns).Delete(ctx, "oom", metav1.DeleteOptions{DryRun: dry}),
+	} {
+		if !apierrors.IsForbidden(err) {
+			t.Errorf("%s: want forbidden, got %v", what, err)
+		}
+	}
+
+	c, _ := start(t)
+	tools, err := c.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range tools.Tools {
+		if !x.Annotations.ReadOnlyHint {
+			t.Errorf("default mode exposes %s", x.Name)
+		}
+	}
+	// Remediation switched on, but RBAC still says no.
+	c, _ = start(t, "--enable-remediation", "--remediation-namespaces="+ns)
+	if _, text, isErr := call(t, c, "restart_deployment", map[string]any{"namespace": ns, "name": "healthy"}); !isErr || !strings.Contains(text, `"verb":"patch"`) {
+		t.Errorf("restart without RBAC: %s", text)
+	}
+}
+
+func TestReadTools(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	pod := podNamed(t, c, "healthy")
+	out, _, _ := call(t, c, "list_pods", map[string]any{"label_selector": "app=healthy"})
+	node := out["pods"].([]any)[0].(map[string]any)["node"]
+	for _, tt := range []struct {
+		tool string
+		args map[string]any
+		want string
+	}{
+		{"list_pods", map[string]any{"all_namespaces": true}, `"namespace":"kube-system"`},
+		{"list_pods", map[string]any{"problems_only": true}, `"healthy":false`},
+		{"inspect_node", map[string]any{"name": node}, `"healthy":true`},
+		{"get_pod_logs", map[string]any{"pod": pod}, "password=[REDACTED]"},
+		{"describe_deployment", map[string]any{"name": "healthy"}, "API_TOKEN=[REDACTED]"},
+		{"inspect_events", map[string]any{"warnings_only": true}, `"type":"Warning"`},
+		{"check_permissions", nil, "system:serviceaccount:k8s-mcp:k8s-mcp-server"},
+	} {
+		out, text, isErr := call(t, c, tt.tool, tt.args)
+		if isErr || !strings.Contains(text, tt.want) || out["gaps"] != nil {
+			t.Errorf("%s %v: want %s without gaps, got %s", tt.tool, tt.args, tt.want, text)
+		}
+	}
+	if _, text, isErr := call(t, c, "get_pod_logs", map[string]any{"pod": "gone"}); !isErr || !strings.Contains(text, `"code":"not_found"`) {
+		t.Errorf("missing pod: %s", text)
+	}
+}
+
+func TestDiagnoseBrokenPods(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	for pod, cause := range map[string]string{
+		"crash": "CrashLoopBackOff", "oom": "OOMKilled", "bad-image": "ImagePullError", "bad-command": "ContainerStartError",
+		"too-big": "Unschedulable", "no-secret": "MissingConfigOrSecret", "no-config-volume": "MissingConfigOrSecret",
+		"unbound": "UnboundVolume", "not-ready": "ReadinessProbeFailing", "not-live": "LivenessProbeFailing",
+	} {
+		t.Run(pod, func(t *testing.T) {
+			t.Parallel()
+			name := pod
+			if pod == "crash" {
+				name = podNamed(t, c, "crash")
+			}
+			eventually(t, 90*time.Second, func() string {
+				out, text, isErr := call(t, c, "diagnose_pod_failure", map[string]any{"pod": name})
+				f, _ := out["findings"].([]any)
+				if isErr || len(f) == 0 || f[0].(map[string]any)["cause"] != cause || out["gaps"] != nil {
+					return "want " + cause + " first, got " + text
+				}
+				if pod == "crash" && !(strings.Contains(text, "cannot reach database") && strings.Contains(text, `"workload":"Deployment/crash"`)) {
+					return "crash evidence lacks the log or the workload: " + text
+				}
+				return ""
+			})
+		})
+	}
+}
+
+func TestRemediation(t *testing.T) {
+	if out, err := kubectl("apply", "-n", ns, "-f", "../../deploy/rbac-remediation.yaml"); err != nil {
+		t.Fatal(out)
+	}
+	c, stderr := start(t, "--enable-remediation", "--remediation-namespaces="+ns)
+	target := func(name string, extra map[string]any) map[string]any {
+		m := map[string]any{"namespace": ns, "name": name}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	// apply previews and then confirms, checking that the preview changed nothing.
+	apply := func(tool, name string, extra map[string]any, state ...string) {
+		t.Helper()
+		before, _ := kubectl(state...)
+		var out map[string]any
+		eventually(t, 15*time.Second, func() string { // RBAC grants take a moment to propagate
+			var text string
+			var isErr bool
+			if out, text, isErr = call(t, c, tool, target(name, extra)); isErr {
+				return tool + " preview: " + text
+			}
+			return ""
+		})
+		if after, _ := kubectl(state...); out["applied"] != false || after != before {
+			t.Fatalf("%s preview changed the cluster: %q -> %q", tool, before, after)
+		}
+		args := target(name, extra)
+		args["confirmation_token"] = out["confirmation_token"]
+		out, text, isErr := call(t, c, tool, args)
+		if isErr || out["applied"] != true {
+			t.Fatalf("%s apply: %s", tool, text)
+		}
+		eventually(t, 30*time.Second, func() string {
+			if after, _ := kubectl(state...); after == before {
+				return tool + " had no effect: " + after
+			}
+			return ""
+		})
+		if _, text, isErr := call(t, c, tool, args); !isErr || !strings.Contains(text, "confirmation_token_invalid") {
+			t.Errorf("%s token was accepted twice: %s", tool, text)
+		}
+	}
+	replicas := []string{"get", "deploy", "healthy", "-n", ns, "-o", "jsonpath={.spec.replicas}"}
+	apply("scale_deployment", "healthy", map[string]any{"replicas": 2}, replicas...)
+	apply("restart_deployment", "healthy", nil, "get", "deploy", "healthy", "-n", ns, "-o", "jsonpath={.spec.template.metadata.annotations}")
+	if out, err := kubectl("rollout", "status", "deploy/healthy", "-n", ns, "--timeout=60s"); err != nil {
+		t.Fatal(out)
+	}
+	pod := podNamed(t, c, "healthy")
+	apply("delete_pod", pod, nil, "get", "pod", pod, "-n", ns, "--ignore-not-found", "-o", "jsonpath={.metadata.name}{.metadata.deletionTimestamp}")
+
+	// A change made by someone else after the preview blocks the apply.
+	out, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 4}))
+	if isErr {
+		t.Fatal(text)
+	}
+	if out, err := kubectl("scale", "deploy/healthy", "-n", ns, "--replicas=1"); err != nil {
+		t.Fatal(out)
+	}
+	if _, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 4, "confirmation_token": out["confirmation_token"]})); !isErr || !strings.Contains(text, `"code":"conflict"`) {
+		t.Errorf("stale preview was applied: %s", text)
+	}
+	if n, _ := kubectl(replicas...); n != "1" {
+		t.Errorf("replicas = %s, want 1", n)
+	}
+
+	for _, args := range []map[string]any{{"namespace": "kube-system", "name": "coredns"}, {"namespace": "default", "name": "x"}} {
+		if _, text, isErr := call(t, c, "restart_deployment", args); !isErr || !strings.Contains(text, "refused_by_policy") {
+			t.Errorf("%v was not refused: %s", args, text)
+		}
+	}
+	if _, text, isErr := call(t, c, "delete_pod", target("oom", nil)); !isErr || !strings.Contains(text, "refused_by_policy") {
+		t.Errorf("bare pod was not refused: %s", text)
+	}
+	log := stderr.String()
+	for _, want := range []string{"scale_deployment", "restart_deployment", "delete_pod", `"phase":"apply"`, `"outcome":"failed"`} {
+		if !slices.ContainsFunc(strings.Split(log, "\n"), func(l string) bool { return strings.Contains(l, `"msg":"remediation"`) && strings.Contains(l, want) }) {
+			t.Errorf("audit log lacks %s", want)
+		}
+	}
+}
