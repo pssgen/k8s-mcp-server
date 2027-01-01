@@ -2,7 +2,10 @@ package config
 
 import (
 	"io"
+	"os"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -41,5 +44,21 @@ func TestReadOnlyByDefaultAndNamespacesTrimmed(t *testing.T) {
 	c, err = Parse([]string{"--enable-remediation", "--remediation-namespaces= a, b ,a"}, io.Discard)
 	if err != nil || !slices.Equal(c.RemediationNamespaces, []string{"a", "b"}) {
 		t.Fatalf("got %v, %v", c.RemediationNamespaces, err)
+	}
+}
+
+func TestUsageListsEveryFlag(t *testing.T) {
+	src, err := os.ReadFile("config.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := regexp.MustCompile(`fs\.\w+Var\(&[\w.]+, "([\w-]+)"`).FindAllStringSubmatch(string(src), -1)
+	if len(flags) < 7 {
+		t.Fatalf("found only %d flags", len(flags))
+	}
+	for _, f := range flags {
+		if !strings.Contains(usage, "  --"+f[1]+" ") {
+			t.Errorf("usage does not mention --%s", f[1])
+		}
 	}
 }

@@ -26,6 +26,28 @@ type Config struct {
 	ShowVersion           bool
 }
 
+const usage = `k8s-mcp-server lets MCP clients inspect and diagnose a Kubernetes cluster.
+
+Usage: k8s-mcp-server [flags]
+
+No flags are needed: it uses your current kubeconfig context, read-only.
+
+Common:
+  --context NAME                  kubeconfig context to use
+  --version                       print the version and exit
+
+Allow changes (off by default):
+  --enable-remediation            expose the tools that can change the cluster
+  --remediation-namespaces A,B    namespaces they may touch (required)
+  --max-replicas N                highest count to scale up to (default 50)
+
+Advanced:
+  --kubeconfig PATH               default: $KUBECONFIG, ~/.kube/config, then in-cluster
+  --request-timeout DURATION      time limit for one tool call (default 30s)
+
+Docs: https://github.com/pssgen/k8s-mcp-server
+`
+
 // Parse reads args (without the program name). Usage and errors go to out,
 // which must not be stdout: stdout carries the MCP protocol.
 func Parse(args []string, out io.Writer) (Config, error) {
@@ -33,13 +55,14 @@ func Parse(args []string, out io.Writer) (Config, error) {
 	var namespaces string
 	fs := flag.NewFlagSet("k8s-mcp-server", flag.ContinueOnError)
 	fs.SetOutput(out)
-	fs.StringVar(&c.Kubeconfig, "kubeconfig", "", "path to a kubeconfig (default: $KUBECONFIG, ~/.kube/config, then in-cluster)")
-	fs.StringVar(&c.Context, "context", "", "kubeconfig context to use (default: current context)")
-	fs.BoolVar(&c.EnableRemediation, "enable-remediation", false, "expose the tools that can change the cluster")
-	fs.StringVar(&namespaces, "remediation-namespaces", "", "comma-separated namespaces remediation may touch (required with --enable-remediation)")
-	fs.IntVar(&c.MaxReplicas, "max-replicas", 50, "highest replica count scale_deployment may scale up to")
-	fs.DurationVar(&c.RequestTimeout, "request-timeout", 30*time.Second, "time limit for one tool call")
-	fs.BoolVar(&c.ShowVersion, "version", false, "print the version and exit")
+	fs.StringVar(&c.Kubeconfig, "kubeconfig", "", "")
+	fs.StringVar(&c.Context, "context", "", "")
+	fs.BoolVar(&c.EnableRemediation, "enable-remediation", false, "")
+	fs.StringVar(&namespaces, "remediation-namespaces", "", "")
+	fs.IntVar(&c.MaxReplicas, "max-replicas", 50, "")
+	fs.DurationVar(&c.RequestTimeout, "request-timeout", 30*time.Second, "")
+	fs.BoolVar(&c.ShowVersion, "version", false, "")
+	fs.Usage = func() { fmt.Fprint(out, usage) }
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
