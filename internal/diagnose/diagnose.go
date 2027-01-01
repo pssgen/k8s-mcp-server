@@ -5,12 +5,15 @@ package diagnose
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/pssgen/k8s-mcp-server/internal/kube"
 )
 
 // Causes reported in Finding.Cause.
@@ -35,6 +38,7 @@ const (
 
 // Input is everything the rules look at. Only Pod is required.
 type Input struct {
+	Now    time.Time // used to tell a recovered container from a restart loop
 	Pod    *corev1.Pod
 	Events []corev1.Event // about this pod, newest first
 	Node   *corev1.Node
@@ -148,6 +152,10 @@ func scheduling(in Input) []Finding {
 	}
 	add("insufficient cpu", "not enough free CPU", "Lower the CPU request or add node capacity.")
 	add("insufficient memory", "not enough free memory", "Lower the memory request or add node capacity.")
+	for _, r := range extendedShortages(msg) {
+		why = append(why, "not enough free "+r)
+		fix = append(fix, fmt.Sprintf("Check with inspect_node that nodes advertise %s (a device plugin normally provides it) and that it is not all in use; otherwise add nodes that have it.", r))
+	}
 	add("taint", "nodes have taints the pod does not tolerate", "Add a matching toleration, or remove the taint if it is not intended.")
 	if strings.Contains(lower, "node affinity") || strings.Contains(lower, "node selector") {
 		why = append(why, "no node matches the pod's node selector or affinity")
@@ -166,10 +174,30 @@ func scheduling(in Input) []Finding {
 	ev := []string{"PodScheduled=False: " + msg}
 	for _, c := range in.Pod.Spec.Containers {
 		if r := c.Resources.Requests; len(r) > 0 {
-			ev = append(ev, fmt.Sprintf("container %s requests cpu=%s memory=%s", c.Name, r.Cpu(), r.Memory()))
+			line := fmt.Sprintf("container %s requests cpu=%s memory=%s", c.Name, r.Cpu(), r.Memory())
+			for _, name := range slices.Sorted(maps.Keys(r)) {
+				if q := r[name]; name != corev1.ResourceCPU && name != corev1.ResourceMemory {
+					line += fmt.Sprintf(" %s=%s", name, q.String())
+				}
+			}
+			ev = append(ev, line)
 		}
 	}
 	return []Finding{Finding{Cause: CauseUnschedulable, Summary: summary, Evidence: ev, SuggestedFix: strings.Join(fix, " ")}.withScore(92)}
+}
+
+var insufficient = regexp.MustCompile(`Insufficient ([A-Za-z0-9](?:[\w./-]*\w)?)`)
+
+// extendedShortages returns the resources other than CPU and memory that the
+// scheduler found too little of, such as nvidia.com/gpu.
+func extendedShortages(msg string) []string {
+	var out []string
+	for _, m := range insufficient.FindAllStringSubmatch(msg, -1) {
+		if r := m[1]; r != "cpu" && r != "memory" && !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func mentionsClaim(msg string) bool {
@@ -389,7 +417,7 @@ func containers(in Input) []Finding {
 			ev = append(ev, "currently waiting: "+waiting)
 		}
 		// A container that recovered is history, not the present problem.
-		recovered := s.Ready && s.State.Running != nil
+		recovered := recovered(s, in.Now)
 		if last.Reason == "OOMKilled" {
 			score := 97
 			if recovered {
@@ -420,6 +448,16 @@ func containers(in Input) []Finding {
 		out = append(out, f.withScore(score))
 	}
 	return out
+}
+
+// recovered reports whether a container that failed before is fine now. One
+// that restarts often must stay up for a while first, because a container in
+// a restart loop also looks ready between two failures.
+func recovered(s corev1.ContainerStatus, now time.Time) bool {
+	if !s.Ready || s.State.Running == nil {
+		return false
+	}
+	return s.RestartCount < 3 || now.Sub(s.State.Running.StartedAt.Time) >= 10*time.Minute
 }
 
 func explainExit(code int32) (why, fix string) {
@@ -475,6 +513,14 @@ func probes(in Input) []Finding {
 				f.Cause, f.Summary = CauseLivenessProbe, "The liveness probe fails, so the kubelet restarts the container."
 				f.SuggestedFix = "Check the probe's path, port and timing against the application, and add a startup probe if it starts slowly."
 				score = 90
+				// An event from the current run means it is failing again.
+				seen := kube.EventTime(&e)
+				failingNow := s.State.Running != nil && seen.After(s.State.Running.StartedAt.Time) && in.Now.Sub(seen) < 5*time.Minute
+				if recovered(s, in.Now) && !failingNow {
+					f.Summary = "The liveness probe failed earlier and the container was restarted. It is running and ready now."
+					f.SuggestedFix = "No action is needed unless it happens again. If it does, check the probe's path, port and timing."
+					score = 42
+				}
 			case "Startup":
 				if s.Started != nil && *s.Started {
 					continue

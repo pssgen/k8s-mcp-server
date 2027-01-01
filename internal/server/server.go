@@ -55,14 +55,14 @@ func New(client *kube.Client, cfg config.Config, version string, log *slog.Logge
 	add(s, t, read("check_permissions", "Show which of this server's tools the current Kubernetes identity may use in a namespace, and which permissions are missing."), t.checkPermissions)
 
 	if cfg.EnableRemediation {
-		m := remediate.New(client, cfg.RemediationNamespaces, log)
+		m := remediate.New(client, cfg.RemediationNamespaces, int32(cfg.MaxReplicas), log)
 		write := func(name, desc string) *mcp.Tool {
 			closed, destructive := false, true
 			return &mcp.Tool{Name: name, Description: desc + " Call without confirmation_token for a preview, then again with the token to apply.",
 				Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructive, OpenWorldHint: &closed}}
 		}
 		add(s, t, write("restart_deployment", "Restart a deployment's pods with a rolling restart."), m.RestartDeployment)
-		add(s, t, write("scale_deployment", "Change a deployment's replica count."), func(ctx context.Context, in scaleInput) (remediate.Result, error) {
+		add(s, t, write("scale_deployment", "Change a deployment's replica count. Scaling up is capped by the server's settings."), func(ctx context.Context, in scaleInput) (remediate.Result, error) {
 			return m.ScaleDeployment(ctx, remediate.Target{Namespace: in.Namespace, Name: in.Name, ConfirmationToken: in.ConfirmationToken}, in.Replicas)
 		})
 		add(s, t, write("delete_pod", "Delete one pod so that its controller recreates it. Pods without a controller are refused."), m.DeletePod)

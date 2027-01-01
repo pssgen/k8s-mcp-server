@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ type Config struct {
 	Context               string
 	EnableRemediation     bool
 	RemediationNamespaces []string
+	MaxReplicas           int
 	RequestTimeout        time.Duration
 	ShowVersion           bool
 }
@@ -35,6 +37,7 @@ func Parse(args []string, out io.Writer) (Config, error) {
 	fs.StringVar(&c.Context, "context", "", "kubeconfig context to use (default: current context)")
 	fs.BoolVar(&c.EnableRemediation, "enable-remediation", false, "expose the tools that can change the cluster")
 	fs.StringVar(&namespaces, "remediation-namespaces", "", "comma-separated namespaces remediation may touch (required with --enable-remediation)")
+	fs.IntVar(&c.MaxReplicas, "max-replicas", 50, "highest replica count scale_deployment may scale up to")
 	fs.DurationVar(&c.RequestTimeout, "request-timeout", 30*time.Second, "time limit for one tool call")
 	fs.BoolVar(&c.ShowVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -54,6 +57,9 @@ func Parse(args []string, out io.Writer) (Config, error) {
 func (c Config) validate() error {
 	if c.RequestTimeout <= 0 {
 		return errors.New("--request-timeout must be positive")
+	}
+	if c.MaxReplicas < 1 || c.MaxReplicas > math.MaxInt32 {
+		return errors.New("--max-replicas must be a positive 32-bit number")
 	}
 	if c.EnableRemediation && len(c.RemediationNamespaces) == 0 {
 		return errors.New("--enable-remediation requires --remediation-namespaces")

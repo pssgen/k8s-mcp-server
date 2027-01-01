@@ -19,7 +19,7 @@ An [MCP](https://modelcontextprotocol.io) server that lets AI agents inspect and
 | `check_permissions` | Which tools the current identity can use, and what is missing |
 | `restart_deployment`, `scale_deployment`, `delete_pod` | Only with `--enable-remediation` |
 
-The diagnosis recognizes crash loops, OOM kills, image pull errors, unschedulable pods, missing ConfigMaps or Secrets, failing probes, unbound volumes, mount failures, start errors, sandbox failures, evictions and unready nodes.
+The diagnosis recognizes crash loops, OOM kills, image pull errors, unschedulable pods (including GPU shortages), missing ConfigMaps or Secrets, failing probes, unbound volumes, mount failures, start errors, sandbox failures, evictions and unready nodes.
 
 ## Quick start
 
@@ -54,6 +54,7 @@ Then ask, for example: "Which pods in `shop` are unhealthy, and why?"
 | `--request-timeout` | `30s` | Time limit for one tool call |
 | `--enable-remediation` | off | Register the tools that change the cluster |
 | `--remediation-namespaces` | none | Comma-separated allowlist, required with the flag above |
+| `--max-replicas` | `50` | Highest count `scale_deployment` may scale up to |
 | `--version` | | Print the version |
 
 ## Use a dedicated identity
@@ -80,7 +81,7 @@ k8s-mcp-server --enable-remediation --remediation-namespaces=shop,staging
 1. The first call does a server-side dry run and returns a preview with a `confirmation_token`. Nothing changes.
 2. The second call, with the same arguments and the token, applies the change.
 
-A token works once, for two minutes, for that exact change. The change is refused if the deployment's spec changed after the preview, or if the pod was replaced or became ready. `kube-system` is always refused, as are pods that no controller would recreate. Every attempt is logged to stderr as JSON.
+A token works once, for two minutes, for that exact change. The change is refused if the deployment's spec changed after the preview, or if the pod was replaced or became ready. Scaling up beyond `--max-replicas` is refused. `kube-system` is always refused, as are pods that no controller would recreate. Every attempt is logged to stderr as JSON.
 
 **The token is not human approval.** An agent can make both calls itself. What a person controls is the MCP client's permission prompt for these tools, the namespace allowlist and the cluster's RBAC.
 

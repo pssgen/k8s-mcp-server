@@ -32,7 +32,7 @@ func objects() []runtime.Object {
 	now := metav1.Now()
 	crashing := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "app", UID: "p1", Labels: labels, OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-rs", UID: "rs1", Controller: &controller}}},
-		Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m")}}}}},
+		Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), "nvidia.com/gpu": resource.MustParse("1")}}}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", RestartCount: 7,
 			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
 			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error", Message: "password=hunter2"}}}}},
@@ -44,7 +44,8 @@ func objects() []runtime.Object {
 	}
 	return []runtime.Object{crashing, healthy,
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: corev1.NodeStatus{
-			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+			Capacity:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")},
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), "nvidia.com/gpu": resource.MustParse("4")},
 			Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}, {Type: corev1.NodeDiskPressure, Status: corev1.ConditionTrue}}}},
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app", UID: "d1"}, Spec: appsv1.DeploymentSpec{Replicas: &one, Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "web:1", Args: []string{"--token", "hunter2"},
@@ -139,7 +140,7 @@ func TestReadTools(t *testing.T) {
 		{"list_pods", map[string]any{"all_namespaces": true, "limit": 1}, []string{`"matched":2`, `"truncated":true`}},
 		{"inspect_events", map[string]any{"warnings_only": true}, []string{`"matched":1`, `"reason":"BackOff"`}},
 		{"inspect_events", map[string]any{"kind": "pod", "name": "ok"}, []string{`"matched":1`, `"reason":"Pulled"`}},
-		{"inspect_node", map[string]any{"name": "n1"}, []string{`"healthy":false`, "DiskPressure=True", `"requested":"500m"`, `"requested_percent":25`, `"pod_count":1`}},
+		{"inspect_node", map[string]any{"name": "n1"}, []string{`"healthy":false`, "DiskPressure=True", `"requested":"500m"`, `"requested_percent":25`, `"pod_count":1`, `"requested":"1","requested_percent":25,"resource":"nvidia.com/gpu"`}},
 		{"describe_deployment", map[string]any{"name": "web"}, []string{`"rolled_out":false`, `"revision":"3"`, `"name":"web-1"`, "MODE=prod", "DB_PASSWORD=[REDACTED]"}},
 		{"get_pod_logs", map[string]any{"pod": "web-1"}, []string{`"container":"app"`, "fake logs"}},
 		{"diagnose_pod_failure", map[string]any{"pod": "web-1"}, []string{`"workload":"Deployment/web"`, `"cause":"CrashLoopBackOff"`, "[REDACTED]", "fake logs"}},

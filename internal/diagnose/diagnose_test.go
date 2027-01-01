@@ -3,9 +3,11 @@ package diagnose
 import (
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func waiting(reason, msg string) corev1.ContainerState {
@@ -102,6 +104,9 @@ func TestTopCause(t *testing.T) {
 		{"startup", CauseStartupProbe, "high", "never counts as started", Input{
 			Pod:    pod(corev1.PodRunning, corev1.ContainerStatus{Name: "app", State: running}),
 			Events: []corev1.Event{ev("Unhealthy", "Startup probe failed: refused")}}},
+		{"gpu shortage", CauseUnschedulable, "high", "nvidia.com/gpu", Input{Pod: unscheduled("0/3 nodes are available: 3 Insufficient nvidia.com/gpu. preemption: none.")}},
+		{"gpu shortage is named beside a taint", CauseUnschedulable, "high", "not enough free nvidia.com/gpu", Input{
+			Pod: unscheduled("0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient nvidia.com/gpu.")}},
 		{"claim missing", CauseUnboundVolume, "high", "does not exist", Input{
 			Pod:    withClaim(unscheduled(`persistentvolumeclaim "data" not found`)),
 			Claims: map[string]*corev1.PersistentVolumeClaim{"data": nil}}},
@@ -153,5 +158,32 @@ func TestHealthyPodsHaveNoCurrentCause(t *testing.T) {
 	got := Diagnose(Input{Pod: recovered})
 	if len(got) != 1 || got[0].Confidence != "low" {
 		t.Errorf("recovered pod should give one low-confidence finding: %+v", got)
+	}
+}
+
+func TestLivenessAfterRestart(t *testing.T) {
+	now := time.Unix(100000, 0)
+	tests := []struct {
+		name              string
+		restarts          int32
+		upFor, lastFailed time.Duration // before now
+		confidence        string
+	}{
+		{"one restart, healthy since", 1, 2 * time.Minute, 3 * time.Minute, "low"},
+		{"many restarts long ago", 9, time.Hour, 61 * time.Minute, "low"},
+		{"briefly up inside a restart loop", 5, 20 * time.Second, 25 * time.Second, "high"},
+		{"failing again in the current run", 1, 2 * time.Minute, 5 * time.Second, "high"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			up := corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(now.Add(-tt.upFor))}}
+			e := ev("Unhealthy", "Liveness probe failed: HTTP 500")
+			e.LastTimestamp = metav1.NewTime(now.Add(-tt.lastFailed))
+			got := Diagnose(Input{Now: now, Events: []corev1.Event{e}, Pod: ready(pod(corev1.PodRunning, corev1.ContainerStatus{
+				Name: "app", Ready: true, RestartCount: tt.restarts, State: up, LastTerminationState: exited(137, "Error")}))})
+			if len(got) == 0 || got[0].Cause != CauseLivenessProbe || got[0].Confidence != tt.confidence {
+				t.Fatalf("want liveness/%s first, got %+v", tt.confidence, got)
+			}
+		})
 	}
 }

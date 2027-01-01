@@ -20,6 +20,7 @@ func TestParse(t *testing.T) {
 		{"wildcard", []string{"--enable-remediation", "--remediation-namespaces=*"}, true},
 		{"valid remediation", []string{"--enable-remediation", "--remediation-namespaces=app"}, false},
 		{"stray argument", []string{"oops"}, true},
+		{"zero max replicas", []string{"--max-replicas=0"}, true},
 		{"zero timeout", []string{"--request-timeout=0s"}, true},
 	}
 	for _, tt := range tests {

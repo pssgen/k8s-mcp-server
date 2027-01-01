@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -153,6 +155,13 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 		out.Taints = append(out.Taints, x.ToString())
 	}
 
+	names := []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage}
+	// Extended resources such as nvidia.com/gpu always contain a slash.
+	for _, name := range slices.Sorted(maps.Keys(n.Status.Capacity)) {
+		if strings.Contains(string(name), "/") {
+			names = append(names, name)
+		}
+	}
 	requested := corev1.ResourceList{}
 	counted := false
 	out.Gaps.try(ctx, t.client, "pods on the node", kube.PodsList(""), func() error {
@@ -170,13 +179,13 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 				out.UnhealthyPods = append(out.UnhealthyPods, s)
 			}
 			if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
-				addRequests(requested, p)
+				addRequests(requested, p, names)
 			}
 		}
 		counted = !incomplete
 		return nil
 	})
-	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourcePods, corev1.ResourceEphemeralStorage} {
+	for _, name := range append(names, corev1.ResourcePods) {
 		capacity, alloc := n.Status.Capacity[name], n.Status.Allocatable[name]
 		r := nodeResource{Resource: string(name), Capacity: capacity.String(), Allocatable: alloc.String()}
 		if req := requested[name]; counted {
@@ -198,8 +207,8 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 
 // addRequests adds a pod's effective requests: the larger of its regular
 // containers together with sidecars, and its biggest init step, plus overhead.
-func addRequests(total corev1.ResourceList, p *corev1.Pod) {
-	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+func addRequests(total corev1.ResourceList, p *corev1.Pod, names []corev1.ResourceName) {
+	for _, name := range names {
 		var main, sidecars, initPeak resource.Quantity
 		for _, c := range p.Spec.Containers {
 			main.Add(c.Resources.Requests[name])

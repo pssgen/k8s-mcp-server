@@ -54,18 +54,20 @@ type grant struct {
 
 // Manager issues and redeems confirmation tokens.
 type Manager struct {
-	client     *kube.Client
-	namespaces []string
-	audit      *slog.Logger
-	now        func() time.Time
+	client      *kube.Client
+	namespaces  []string
+	maxReplicas int32
+	audit       *slog.Logger
+	now         func() time.Time
 
 	mu     sync.Mutex
 	grants map[string]grant
 }
 
-// New returns a Manager limited to namespaces. Audit records go to audit.
-func New(c *kube.Client, namespaces []string, audit *slog.Logger) *Manager {
-	return &Manager{client: c, namespaces: namespaces, audit: audit, now: time.Now, grants: map[string]grant{}}
+// New returns a Manager limited to namespaces, which will not scale a
+// deployment up beyond maxReplicas. Audit records go to audit.
+func New(c *kube.Client, namespaces []string, maxReplicas int32, audit *slog.Logger) *Manager {
+	return &Manager{client: c, namespaces: namespaces, maxReplicas: maxReplicas, audit: audit, now: time.Now, grants: map[string]grant{}}
 }
 
 // plan is one validated change to one observed object.
@@ -257,6 +259,11 @@ func (m *Manager) ScaleDeployment(ctx context.Context, t Target, want int32) (Re
 			}
 			if replicas(d) == want {
 				return plan{}, kube.NewError(kube.CodeInvalidInput, fmt.Sprintf("the deployment already has %d replicas", want), "")
+			}
+			// Scaling down stays possible even from above the limit.
+			if want > m.maxReplicas && want > replicas(d) {
+				return plan{}, kube.NewError(kube.CodeRefused, fmt.Sprintf("%d replicas is above this server's limit of %d", want, m.maxReplicas),
+					"Only the person who starts the server can raise it, with --max-replicas.")
 			}
 			p := plan{fingerprint: fp, change: fmt.Sprintf("scale from %d to %d replicas", replicas(d), want),
 				warnings: []string{"If a HorizontalPodAutoscaler manages this deployment, it may undo the change."}}

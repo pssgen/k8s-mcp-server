@@ -240,6 +240,7 @@ func TestDiagnoseBrokenPods(t *testing.T) {
 		"crash": "CrashLoopBackOff", "oom": "OOMKilled", "bad-image": "ImagePullError", "bad-command": "ContainerStartError",
 		"too-big": "Unschedulable", "no-secret": "MissingConfigOrSecret", "no-config-volume": "MissingConfigOrSecret",
 		"unbound": "UnboundVolume", "not-ready": "ReadinessProbeFailing", "not-live": "LivenessProbeFailing",
+		"no-gpu": "Unschedulable",
 	} {
 		t.Run(pod, func(t *testing.T) {
 			t.Parallel()
@@ -253,6 +254,9 @@ func TestDiagnoseBrokenPods(t *testing.T) {
 				if isErr || len(f) == 0 || f[0].(map[string]any)["cause"] != cause || out["gaps"] != nil {
 					return "want " + cause + " first, got " + text
 				}
+				if pod == "no-gpu" && !strings.Contains(text, "not enough free nvidia.com/gpu") {
+					return "the GPU shortage is not named: " + text
+				}
 				if pod == "crash" && !(strings.Contains(text, "cannot reach database") && strings.Contains(text, `"workload":"Deployment/crash"`)) {
 					return "crash evidence lacks the log or the workload: " + text
 				}
@@ -260,6 +264,24 @@ func TestDiagnoseBrokenPods(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestRecoveredPodIsNotBlamedOnItsProbe(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	eventually(t, time.Minute, func() string {
+		out, text, _ := call(t, c, "diagnose_pod_failure", map[string]any{"pod": "recovered"})
+		f, _ := out["findings"].([]any)
+		if p := out["pod"].(map[string]any); p["healthy"] != true || p["restarts"] != 1.0 || len(f) == 0 {
+			return "pod has not recovered from its one restart yet: " + text
+		}
+		for _, x := range f {
+			if x.(map[string]any)["confidence"] != "low" {
+				return "recovered pod has a confident finding: " + text
+			}
+		}
+		return ""
+	})
 }
 
 func TestRemediation(t *testing.T) {
@@ -330,6 +352,9 @@ func TestRemediation(t *testing.T) {
 		t.Errorf("replicas = %s, want 1", n)
 	}
 
+	if _, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 100000})); !isErr || !strings.Contains(text, "refused_by_policy") {
+		t.Errorf("huge scale was not refused: %s", text)
+	}
 	for _, args := range []map[string]any{{"namespace": "kube-system", "name": "coredns"}, {"namespace": "default", "name": "x"}} {
 		if _, text, isErr := call(t, c, "restart_deployment", args); !isErr || !strings.Contains(text, "refused_by_policy") {
 			t.Errorf("%v was not refused: %s", args, text)

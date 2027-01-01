@@ -75,7 +75,7 @@ func setup(t *testing.T) *fixture {
 	f.api.PrependReactor("patch", "deployments", write(dep))
 	f.api.PrependReactor("update", "deployments", write(&autoscalingv1.Scale{}))
 	f.api.PrependReactor("delete", "pods", write(nil))
-	f.Manager = New(&kube.Client{API: f.api}, []string{"app"}, slog.New(slog.NewJSONHandler(f.audit, nil)))
+	f.Manager = New(&kube.Client{API: f.api}, []string{"app"}, 50, slog.New(slog.NewJSONHandler(f.audit, nil)))
 	f.Manager.now = func() time.Time { return f.clock }
 	return f
 }
@@ -214,5 +214,20 @@ func TestChangedObjectIsNotTouched(t *testing.T) {
 	}
 	_, err = f.DeletePod(ctx, Target{"app", "web-1", p.ConfirmationToken})
 	wantCode(t, err, kube.CodeConflict)
+	f.wantWrites(t, 0)
+}
+
+func TestScaleLimit(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t) // the deployment has 2 replicas
+	_, err := f.ScaleDeployment(ctx, Target{Namespace: "app", Name: "web"}, 100000)
+	wantCode(t, err, kube.CodeRefused)
+	if _, err := f.ScaleDeployment(ctx, Target{Namespace: "app", Name: "web"}, 50); err != nil {
+		t.Errorf("scaling to the limit: %v", err)
+	}
+	f.maxReplicas = 0
+	if _, err := f.ScaleDeployment(ctx, Target{Namespace: "app", Name: "web"}, 1); err != nil {
+		t.Errorf("scaling down must work even above the limit: %v", err)
+	}
 	f.wantWrites(t, 0)
 }

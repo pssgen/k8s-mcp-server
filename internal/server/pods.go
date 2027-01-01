@@ -241,7 +241,7 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 		return out, err
 	}
 	out.Pod = summarize(pod)
-	data := diagnose.Input{Pod: pod, Claims: map[string]*corev1.PersistentVolumeClaim{}, Logs: map[string]string{}}
+	data := diagnose.Input{Now: time.Now(), Pod: pod, Claims: map[string]*corev1.PersistentVolumeClaim{}, Logs: map[string]string{}}
 
 	out.Gaps.try(ctx, t.client, "events", kube.EventsList(ns), func() (err error) {
 		data.Events, _, err = t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: "Pod", Name: pod.Name, UID: string(pod.UID)})

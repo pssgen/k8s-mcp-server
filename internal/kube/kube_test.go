@@ -9,6 +9,14 @@ func TestRedactMasksCredentials(t *testing.T) {
 	const secret = "hunter2hunter2"
 	for _, in := range []string{
 		"DB_PASSWORD=" + secret,
+		"DB_PASS=" + secret,
+		"REDIS_PASS: " + secret,
+		`{"dbPass":"` + secret + `"}`,
+		"PGPASS=" + secret,
+		"app --password " + secret + " --port 80",
+		"exec app --db-pass '" + secret + " x' && run",
+		`sh -c "app --api-key \"` + secret + `\""`,
+		"app -token " + secret,
 		`{"password": "` + secret + `"}`,
 		`{\"api_key\":\"` + secret + `\"}`,
 		"Authorization: Bearer " + secret,
@@ -37,6 +45,9 @@ func TestRedactKeepsDiagnosticText(t *testing.T) {
 		`couldn't find key password in Secret default/app`,
 		"max_tokens=500 elapsed=3s",
 		"GET http://api:8080/v1 200",
+		"pass: 12 fail: 3",
+		"unknown flag: --password",
+		"app --token-ttl 30 --port 80",
 		"dial tcp 10.0.0.1:5432: connect: connection refused",
 	} {
 		if got := Redact(in); got != in {
@@ -48,6 +59,11 @@ func TestRedactKeepsDiagnosticText(t *testing.T) {
 func TestRedactEnvAndArgs(t *testing.T) {
 	if got := RedactEnv("SIGNING_KEY", "abc"); got != redacted {
 		t.Errorf("SIGNING_KEY = %q", got)
+	}
+	for _, name := range []string{"DB_PASS", "REDIS_PASS", "dbPass", "PGPASS"} {
+		if got := RedactEnv(name, "abc"); got != redacted {
+			t.Errorf("%s = %q", name, got)
+		}
 	}
 	if got := RedactEnv("LOG_LEVEL", "debug"); got != "debug" {
 		t.Errorf("LOG_LEVEL = %q", got)
