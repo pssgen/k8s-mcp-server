@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -119,17 +120,13 @@ func (t *tools) describeWorkload(ctx context.Context, in workloadInput) (workloa
 	case kube.Deployment:
 		delete(owners, string(w.UID))
 		out.Gaps.try(ctx, t.client, "revisions", kube.ReplicaSetsList(ns), func() error {
-			sets, err := t.client.API.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{LabelSelector: out.Selector})
+			sets, err := t.replicaSets(ctx, w)
 			if err != nil {
 				return err
 			}
-			for _, rs := range sets.Items {
-				if !metav1.IsControlledBy(&rs, w) {
-					continue
-				}
+			for _, rs := range sets {
 				owners[string(rs.UID)] = true
-				n, _ := strconv.ParseInt(rs.Annotations["deployment.kubernetes.io/revision"], 10, 64)
-				out.Revisions = append(out.Revisions, revision{Revision: n, Name: rs.Name, Replicas: &rs.Status.Replicas, Age: age(rs.CreationTimestamp), Images: images(rs.Spec.Template)})
+				out.Revisions = append(out.Revisions, revision{Revision: revisionOf(&rs), Name: rs.Name, Replicas: &rs.Status.Replicas, Age: age(rs.CreationTimestamp), Images: images(rs.Spec.Template)})
 			}
 			return nil
 		})
@@ -313,4 +310,20 @@ func quantities(l corev1.ResourceList) map[string]string {
 		out[string(k)] = v.String()
 	}
 	return out
+}
+
+// replicaSets returns a Deployment's ReplicaSets, newest revision first.
+func (t *tools) replicaSets(ctx context.Context, w *kube.Workload) ([]appsv1.ReplicaSet, error) {
+	l, err := t.client.API.AppsV1().ReplicaSets(w.Namespace).List(ctx, metav1.ListOptions{LabelSelector: metav1.FormatLabelSelector(w.Selector)})
+	if err != nil {
+		return nil, err
+	}
+	mine := slices.DeleteFunc(l.Items, func(rs appsv1.ReplicaSet) bool { return !metav1.IsControlledBy(&rs, w) })
+	slices.SortFunc(mine, func(a, b appsv1.ReplicaSet) int { return cmp.Compare(revisionOf(&b), revisionOf(&a)) })
+	return mine, nil
+}
+
+func revisionOf(rs *appsv1.ReplicaSet) int64 {
+	n, _ := strconv.ParseInt(rs.Annotations["deployment.kubernetes.io/revision"], 10, 64)
+	return n
 }

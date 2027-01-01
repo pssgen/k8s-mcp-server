@@ -30,7 +30,7 @@ type problem struct {
 	Namespace string `json:"namespace,omitempty"`
 	Name      string `json:"name"`
 	Summary   string `json:"summary"`
-	Example   string `json:"example_pod,omitempty" jsonschema:"an affected pod to pass to diagnose_pod_failure"`
+	Example   string `json:"example_pod,omitempty" jsonschema:"an affected pod; diagnose_workload takes the kind and name directly"`
 }
 
 type tally struct {
@@ -257,7 +257,6 @@ func (t *tools) surveyPods(ctx context.Context, ns string, s *survey, broken *br
 }
 
 func (t *tools) surveyWorkloads(ctx context.Context, ns string, s *survey) {
-	apps := t.client.API.AppsV1()
 	check := func(what string, w *kube.Workload) {
 		ok := w.Available >= w.Desired
 		s.count(what, ok)
@@ -276,50 +275,17 @@ func (t *tools) surveyWorkloads(ctx context.Context, ns string, s *survey) {
 		}
 		s.problems = append(s.problems, p)
 	}
-	for _, x := range []struct {
-		kind string
-		list func(metav1.ListOptions) ([]*kube.Workload, string, error)
-	}{
-		{kube.Deployment, func(o metav1.ListOptions) ([]*kube.Workload, string, error) {
-			l, err := apps.Deployments(ns).List(ctx, o)
-			if err != nil {
-				return nil, "", err
-			}
-			return convert(l.Items, kube.FromDeployment), l.Continue, nil
-		}},
-		{kube.StatefulSet, func(o metav1.ListOptions) ([]*kube.Workload, string, error) {
-			l, err := apps.StatefulSets(ns).List(ctx, o)
-			if err != nil {
-				return nil, "", err
-			}
-			return convert(l.Items, kube.FromStatefulSet), l.Continue, nil
-		}},
-		{kube.DaemonSet, func(o metav1.ListOptions) ([]*kube.Workload, string, error) {
-			l, err := apps.DaemonSets(ns).List(ctx, o)
-			if err != nil {
-				return nil, "", err
-			}
-			return convert(l.Items, kube.FromDaemonSet), l.Continue, nil
-		}},
-	} {
-		what := strings.ToLower(x.kind) + "s"
-		s.gaps.try(ctx, t.client, what, kube.WorkloadPermission("list", x.kind, "", ns), func() error {
-			all, more, err := kube.ListAll(metav1.ListOptions{}, x.list)
-			s.incomplete(what, more)
+	for _, kind := range []string{kube.Deployment, kube.StatefulSet, kube.DaemonSet} {
+		what := strings.ToLower(kind) + "s"
+		s.gaps.try(ctx, t.client, what, kube.WorkloadPermission("list", kind, "", ns), func() error {
+			all, err := t.client.ListWorkloads(ctx, kind, ns)
+			s.incomplete(what, len(all) >= kube.MaxScan)
 			for _, w := range all {
 				check(what, w)
 			}
 			return err
 		})
 	}
-}
-
-func convert[T any](items []T, f func(*T) *kube.Workload) []*kube.Workload {
-	out := make([]*kube.Workload, len(items))
-	for i := range items {
-		out[i] = f(&items[i])
-	}
-	return out
 }
 
 func (t *tools) surveyJobs(ctx context.Context, ns string, s *survey) {

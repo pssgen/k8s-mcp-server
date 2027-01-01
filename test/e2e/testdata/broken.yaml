@@ -130,7 +130,7 @@ spec:
     - name: app
       image: busybox:1.37
       command: [sh, -c, "if [ -f /s/ran ]; then touch /s/ok; fi; touch /s/ran; sleep 100000"]
-      livenessProbe: {exec: {command: [test, -f, /s/ok]}, periodSeconds: 2, failureThreshold: 1, initialDelaySeconds: 1}
+      livenessProbe: {exec: {command: [test, -f, /s/ok]}, periodSeconds: 2, failureThreshold: 1, initialDelaySeconds: 2, timeoutSeconds: 15}
       volumeMounts: [{name: s, mountPath: /s}]
   volumes: [{name: s, emptyDir: {}}]
 ---

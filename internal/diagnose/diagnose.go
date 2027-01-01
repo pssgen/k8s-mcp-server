@@ -33,6 +33,7 @@ const (
 	CauseEvicted         = "Evicted"
 	CauseNodeNotReady    = "NodeNotReady"
 	CauseSandbox         = "PodSandboxFailed"
+	CauseStuckDeletion   = "StuckTerminating"
 	CauseUnknown         = "Unknown"
 )
 
@@ -42,6 +43,9 @@ type Input struct {
 	Pod    *corev1.Pod
 	Events []corev1.Event // about this pod, newest first
 	Node   *corev1.Node
+	// Nodes is every node, needed only for a pod that lacks an extended
+	// resource such as a GPU.
+	Nodes []corev1.Node
 	// Claims holds the pod's PVCs that were readable, by name. A nil value
 	// means the claim does not exist.
 	Claims map[string]*corev1.PersistentVolumeClaim
@@ -53,10 +57,13 @@ type Input struct {
 type Finding struct {
 	Cause        string   `json:"cause"`
 	Confidence   string   `json:"confidence" jsonschema:"high, medium or low"`
+	Object       string   `json:"object,omitempty" jsonschema:"the object to fix, if it is not the one asked about"`
 	Container    string   `json:"container,omitempty"`
 	Summary      string   `json:"summary"`
 	Evidence     []string `json:"evidence"`
 	SuggestedFix string   `json:"suggested_fix"`
+	AffectedPods int      `json:"affected_pods,omitempty"`
+	ExamplePod   string   `json:"example_pod,omitempty"`
 
 	score int
 }
@@ -96,6 +103,12 @@ func Healthy(pod *corev1.Pod) bool {
 // Diagnose returns findings, most likely root cause first. A healthy pod
 // with no suspicious history yields none.
 func Diagnose(in Input) []Finding {
+	if in.Pod.DeletionTimestamp != nil {
+		// Containers that exit during deletion are not failures.
+		out := append(node(in), terminating(in))
+		rank(out)
+		return out
+	}
 	var out []Finding
 	for _, rule := range []func(Input) []Finding{
 		evicted, scheduling, volumes, images, config, sandbox, containers, probes, node,
@@ -105,8 +118,25 @@ func Diagnose(in Input) []Finding {
 	if len(out) == 0 && !Healthy(in.Pod) {
 		out = append(out, unknown(in))
 	}
-	slices.SortStableFunc(out, func(a, b Finding) int { return cmp.Compare(b.score, a.score) })
+	rank(out)
 	return out
+}
+
+func terminating(in Input) Finding {
+	// The timestamp already includes the grace period.
+	over := in.Now.Sub(in.Pod.DeletionTimestamp.Time)
+	f := Finding{Cause: CauseStuckDeletion, Summary: "The pod is shutting down within its grace period.", Evidence: []string{"must stop by " + in.Pod.DeletionTimestamp.UTC().Format(time.RFC3339)},
+		SuggestedFix: "Wait for it to stop."}
+	if over < time.Minute {
+		return f.withScore(20)
+	}
+	f.Summary = fmt.Sprintf("The pod should have stopped %s ago but still exists.", over.Round(time.Minute))
+	f.SuggestedFix = "Check its node with inspect_node: the kubelet may be down, or a volume may not unmount."
+	if len(in.Pod.Finalizers) > 0 {
+		f.Evidence = append(f.Evidence, "finalizers: "+strings.Join(in.Pod.Finalizers, ", "))
+		f.SuggestedFix = "Find the controller responsible for the finalizers and why it does not finish. Removing a finalizer by hand skips its cleanup."
+	}
+	return f.withScore(90)
 }
 
 func evicted(in Input) []Finding {
@@ -154,6 +184,11 @@ func scheduling(in Input) []Finding {
 	add("insufficient memory", "not enough free memory", "Lower the memory request or add node capacity.")
 	for _, r := range extendedShortages(msg) {
 		why = append(why, "not enough free "+r)
+		if in.Nodes != nil {
+			w, f := explainExtended(r, in.Nodes)
+			why[len(why)-1], fix = w, append(fix, f)
+			continue
+		}
 		fix = append(fix, fmt.Sprintf("Check with inspect_node that nodes advertise %s (a device plugin normally provides it) and that it is not all in use; otherwise add nodes that have it.", r))
 	}
 	add("taint", "nodes have taints the pod does not tolerate", "Add a matching toleration, or remove the taint if it is not intended.")
@@ -198,6 +233,38 @@ func extendedShortages(msg string) []string {
 		}
 	}
 	return out
+}
+
+// explainExtended tells a missing device from a busy one.
+func explainExtended(name string, nodes []corev1.Node) (why, fix string) {
+	var usable, broken []string
+	for _, n := range nodes {
+		capacity, alloc := n.Status.Capacity[corev1.ResourceName(name)], n.Status.Allocatable[corev1.ResourceName(name)]
+		switch {
+		case !alloc.IsZero():
+			usable = append(usable, fmt.Sprintf("%s (%s)", n.Name, alloc.String()))
+		case !capacity.IsZero():
+			broken = append(broken, n.Name)
+		}
+	}
+	switch {
+	case len(usable) > 0:
+		return fmt.Sprintf("not enough free %s: %s provide it, but too little is free", name, strings.Join(usable, ", ")),
+			"Free some by stopping other workloads, lower the request, or add nodes that have it."
+	case len(broken) > 0:
+		return fmt.Sprintf("not enough free %s: %s has the devices, but none is healthy", name, strings.Join(broken, ", ")),
+			"Check the device plugin's pods and the device driver on that node."
+	}
+	return fmt.Sprintf("not enough free %s: no node in the cluster provides it", name),
+		"Add a node that has it, or install the device plugin that advertises it, such as the NVIDIA device plugin."
+}
+
+// ExtendedShortage reports whether the scheduler lacks a resource other than
+// CPU and memory for this pod.
+func ExtendedShortage(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && len(extendedShortages(c.Message)) > 0
+	})
 }
 
 func mentionsClaim(msg string) bool {
@@ -440,6 +507,10 @@ func containers(in Input) []Finding {
 		if f.Cause == CauseContainerFailed {
 			f.Summary = "The container exited: " + why
 		}
+		if hint, fix := explainLog(in.Logs[s.Name]); hint != "" {
+			f.Summary += " " + hint
+			f.SuggestedFix = fix
+		}
 		score := 85
 		if recovered {
 			f.Summary += " It is running again now."
@@ -565,9 +636,6 @@ func node(in Input) []Finding {
 
 func unknown(in Input) Finding {
 	ev := []string{fmt.Sprintf("phase=%s reason=%s %s", in.Pod.Status.Phase, cmp.Or(in.Pod.Status.Reason, "none"), in.Pod.Status.Message)}
-	if in.Pod.DeletionTimestamp != nil {
-		ev = append(ev, fmt.Sprintf("pod is terminating since %s, finalizers: %v", in.Pod.DeletionTimestamp.UTC().Format(time.RFC3339), in.Pod.Finalizers))
-	}
 	for _, s := range statuses(in.Pod) {
 		if s.State.Waiting != nil {
 			ev = append(ev, fmt.Sprintf("container %s is waiting: %s %s", s.Name, s.State.Waiting.Reason, s.State.Waiting.Message))

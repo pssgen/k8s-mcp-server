@@ -57,6 +57,12 @@ func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (perm
 		changes            bool
 	}{
 		{tool: "cluster_overview", optional: slices.Concat(perms{kube.PodsList(ns), kube.NodesList(), kube.PVCsList(ns), kube.EventsList(ns)}, work("list", "", append(rolling, kube.Job)...))},
+		{tool: "diagnose_workload", required: work("get", "", kube.Deployment), optional: slices.Concat(work("get", "", kube.StatefulSet, kube.DaemonSet, kube.Job, kube.CronJob),
+			perms{kube.PodsList(ns), kube.PodLogs(ns), kube.EventsList(ns), kube.ReplicaSetsList(ns), kube.NodesGet(), kube.PVCsGet(ns), quotasList(ns), budgetsList(ns), autoscalersList(ns)})},
+		{tool: "diagnose_service", required: perms{servicesPermission("get", ns)}, optional: perms{kube.PodsList(ns), kube.PodsList(metav1.NamespaceSystem), kube.Permission{Verb: "list", Group: "discovery.k8s.io", Resource: "endpointslices", Namespace: ns},
+			netPermission("list", "networkpolicies", ns), netPermission("list", "ingresses", ns), netPermission("list", "ingressclasses", "")}},
+		{tool: "what_changed", optional: slices.Concat(work("list", "", rolling...), perms{kube.ReplicaSetsList(ns), kube.Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}, kube.EventsList(ns),
+			kube.Permission{Verb: "list", Resource: "configmaps", Namespace: ns}})},
 		{tool: "list_pods", required: perms{kube.PodsList(ns)}},
 		{tool: "diagnose_pod_failure", required: perms{kube.PodsGet(ns)}, optional: perms{kube.EventsList(ns), kube.PodLogs(ns), kube.NodesGet(), kube.PVCsGet(ns), kube.ReplicaSetsGet(ns)}},
 		{tool: "get_pod_logs", required: perms{kube.PodsGet(ns), kube.PodLogs(ns)}},

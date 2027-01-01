@@ -30,6 +30,17 @@ func (r Resource) Permission(verb, ns string) Permission {
 	return Permission{Verb: verb, Group: r.Group, Resource: r.GroupVersionResource.Resource, Namespace: ns}
 }
 
+func (r Resource) path(ns string) string {
+	path := "/api/" + r.Version
+	if r.Group != "" {
+		path = "/apis/" + r.Group + "/" + r.Version
+	}
+	if r.Namespaced && ns != "" {
+		path += "/namespaces/" + ns
+	}
+	return path + "/" + r.GroupVersionResource.Resource
+}
+
 // Resolve finds a resource type from what people write: Deployment,
 // deployments, deploy, or certificates.cert-manager.io. Secrets are refused.
 func (c *Client) Resolve(name string) (Resource, error) {
@@ -85,15 +96,7 @@ type Table struct {
 // ListTable lists objects the way kubectl get prints them. The API server
 // chooses the columns, so custom resources work as well.
 func (c *Client) ListTable(ctx context.Context, r Resource, ns, selector string, limit int) (Table, error) {
-	path := "/api/" + r.Version
-	if r.Group != "" {
-		path = "/apis/" + r.Group + "/" + r.Version
-	}
-	if r.Namespaced && ns != "" {
-		path += "/namespaces/" + ns
-	}
-	path += "/" + r.GroupVersionResource.Resource
-	req := c.REST.Get().AbsPath(path).Param("limit", strconv.Itoa(limit)).
+	req := c.REST.Get().AbsPath(r.path(ns)).Param("limit", strconv.Itoa(limit)).
 		SetHeader("Accept", "application/json;as=Table;v=v1;g=meta.k8s.io,application/json")
 	if selector != "" {
 		req = req.Param("labelSelector", selector)
@@ -151,7 +154,7 @@ func parseTable(raw []byte, showNamespace bool) (Table, error) {
 		for _, i := range keep {
 			cell := ""
 			if i < len(row.Cells) && row.Cells[i] != nil {
-				cell = clip(Redact(fmt.Sprint(row.Cells[i])), 200)
+				cell = Clip(Redact(fmt.Sprint(row.Cells[i])), 200)
 			}
 			out = append(out, cell)
 		}
@@ -215,6 +218,14 @@ func tidy(obj map[string]any) (map[string]any, bool, error) {
 // Names such as secretName only point at one and are kept.
 var credentialField = regexp.MustCompile(`(?i)(?:` + credentialWord + `|pass|dsn|connection_?string)$`)
 
+// RedactField masks the value of a named field.
+func RedactField(name, value string) string {
+	if value != "" && credentialField.MatchString(name) {
+		return redacted
+	}
+	return Redact(value)
+}
+
 type trimmer struct {
 	maxText, maxItems int
 	cut               bool
@@ -243,7 +254,7 @@ func (t *trimmer) value(key string, v any) any {
 		}
 		return out
 	case []any:
-		if texts, ok := allStrings(v); ok {
+		if texts, ok := Strings(v); ok {
 			v = make([]any, len(texts))
 			for i, s := range RedactArgs(texts) {
 				v[i] = s
@@ -260,19 +271,17 @@ func (t *trimmer) value(key string, v any) any {
 		}
 		return out
 	case string:
-		if v != "" && credentialField.MatchString(key) {
-			return redacted
-		}
-		s := Redact(v)
+		s := RedactField(key, v)
 		if len(s) > t.maxText {
 			t.cut = true
 		}
-		return clip(s, t.maxText)
+		return Clip(s, t.maxText)
 	}
 	return v
 }
 
-func allStrings(v []any) ([]string, bool) {
+// Strings converts a list to text, if it holds nothing else.
+func Strings(v []any) ([]string, bool) {
 	out := make([]string, len(v))
 	for i, x := range v {
 		s, ok := x.(string)
@@ -284,10 +293,28 @@ func allStrings(v []any) ([]string, bool) {
 	return out, len(v) > 0
 }
 
-// clip shortens s to about n bytes and says how much was cut.
-func clip(s string, n int) string {
+// Clip shortens s to about n bytes and says how much was cut.
+func Clip(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
 	return fmt.Sprintf("%s... [%d bytes cut]", strings.ToValidUTF8(s[:n], ""), len(s)-n)
+}
+
+// ListMetadata lists objects without their content, so that reading what
+// changed never transfers ConfigMap data and the like.
+func (c *Client) ListMetadata(ctx context.Context, r Resource, ns string) ([]metav1.PartialObjectMetadata, error) {
+	if c.REST == nil {
+		return nil, NewError(CodeUnavailable, "no REST client", "")
+	}
+	raw, err := c.REST.Get().AbsPath(r.path(ns)).Param("limit", strconv.Itoa(pageSize)).
+		SetHeader("Accept", "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io").Do(ctx).Raw()
+	if err != nil {
+		return nil, err
+	}
+	var list metav1.PartialObjectMetadataList
+	if err := json.Unmarshal(raw, &list); err != nil {
+		return nil, fmt.Errorf("parse listing: %w", err)
+	}
+	return list.Items, nil
 }

@@ -15,6 +15,7 @@ import (
 	authv1 "k8s.io/api/authorization/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	netv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -53,6 +54,8 @@ func objects() []runtime.Object {
 		&batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "report", Namespace: "app", UID: "c1"}, Spec: batchv1.CronJobSpec{Schedule: "0 3 * * *"}},
 		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "app", UID: "s1"}, Spec: appsv1.StatefulSetSpec{Replicas: &one, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}},
 			Status: appsv1.StatefulSetStatus{Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app"}, Spec: corev1.ServiceSpec{Selector: labels, Ports: []corev1.ServicePort{{Port: 80}}}},
+		&netv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: "front", Namespace: "app"}, Spec: netv1.IngressSpec{DefaultBackend: &netv1.IngressBackend{Service: &netv1.IngressServiceBackend{Name: "gone"}}}},
 		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "app"}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending}},
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: corev1.NodeStatus{
 			Capacity:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")},
@@ -61,7 +64,7 @@ func objects() []runtime.Object {
 		&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "app", UID: "d1"}, Spec: appsv1.DeploymentSpec{Replicas: &one, Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "web:1", Args: []string{"--token", "hunter2"},
 				Env: []corev1.EnvVar{{Name: "DB_PASSWORD", Value: "hunter2"}, {Name: "MODE", Value: "prod"}}}}}}}},
-		&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "app", UID: "rs1", Labels: labels, Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
+		&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: now, Name: "web-rs", Namespace: "app", UID: "rs1", Labels: labels, Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: "d1", Controller: &controller}}}},
 		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "e1", Namespace: "app"}, Type: "Warning", Reason: "BackOff", Message: "token=hunter2", LastTimestamp: now,
 			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "web-rs-1", UID: "p1", Namespace: "app"}},
@@ -156,11 +159,11 @@ func toolNames(t *testing.T, c *mcp.ClientSession) []string {
 
 func TestRemediationToolsAreOptIn(t *testing.T) {
 	c, _ := connect(t, config.Config{})
-	if n := toolNames(t, c); len(n) != 11 || slices.Contains(n, "delete_pod") {
+	if n := toolNames(t, c); len(n) != 14 || slices.Contains(n, "delete_pod") {
 		t.Errorf("default tools = %v", n)
 	}
 	c, _ = connect(t, config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}})
-	if n := toolNames(t, c); len(n) != 14 {
+	if n := toolNames(t, c); len(n) != 17 {
 		t.Errorf("tools with remediation = %v", n)
 	}
 }
@@ -179,6 +182,12 @@ func TestReadTools(t *testing.T) {
 		{"inspect_node", map[string]any{"name": "n1"}, []string{`"healthy":false`, "DiskPressure=True", `"used":"500m"`, `"requested":"500m"`, `"requested_percent":25`, `"pod_count":1`, `"requested":"1","requested_percent":25,"resource":"nvidia.com/gpu"`}},
 		{"cluster_overview", nil, []string{`"cluster":"dev"`, "1 critical and 3 warning", `"example_pod":"web-rs-1"`, "0 of 1 pods available; unhealthy pods: 1 CrashLoopBackOff", "BackoffLimitExceeded", "DiskPressure=True", "claim is Pending", `"pods":{"healthy":1,"total":2}`}},
 		{"cluster_overview", map[string]any{"namespace": "other"}, []string{"No problems found."}},
+		{"diagnose_workload", map[string]any{"name": "web"}, []string{`"healthy":false`, `"cause":"CrashLoopBackOff"`, `"example_pod":"web-rs-1"`, "fake logs"}},
+		{"diagnose_workload", map[string]any{"kind": "sts", "name": "db"}, []string{`"healthy":true`, `"findings":[]`}},
+		{"diagnose_workload", map[string]any{"kind": "CronJob", "name": "report"}, []string{`"healthy":false`, `"cause":"JobFailed"`}},
+		{"diagnose_service", map[string]any{"name": "web"}, []string{`"cause":"CrashLoopBackOff"`, `"cause":"NoReadyPods"`, `"step":"pods"`, `"status":"broken"`}},
+		{"diagnose_service", map[string]any{"kind": "Ingress", "name": "front"}, []string{`"cause":"BackendServiceMissing"`, "services here: web"}},
+		{"what_changed", map[string]any{"name": "web"}, []string{`"object":"Deployment/web"`, `"type":"warning"`}},
 		{"resource_usage", nil, []string{`"cpu":"150m"`, `"memory":"64Mi"`}},
 		{"describe_workload", map[string]any{"kind": "sts", "name": "db"}, []string{`"kind":"StatefulSet"`, `"rolled_out":true`}},
 		{"describe_workload", map[string]any{"kind": "CronJob", "name": "report"}, []string{`"schedule":"0 3 * * *"`, `"name":"report-1"`, `"state":"Failed"`}},

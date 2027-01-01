@@ -181,3 +181,40 @@ func JobFailed(j *batchv1.Job) (string, bool) {
 	}
 	return "", false
 }
+
+// ListWorkloads lists Deployments, StatefulSets or DaemonSets, up to MaxScan.
+func (c *Client) ListWorkloads(ctx context.Context, kind, ns string) ([]*Workload, error) {
+	apps := c.API.AppsV1()
+	all, _, err := ListAll(metav1.ListOptions{}, func(o metav1.ListOptions) ([]*Workload, string, error) {
+		switch kind {
+		case Deployment:
+			l, err := apps.Deployments(ns).List(ctx, o)
+			if err != nil {
+				return nil, "", err
+			}
+			return convert(l.Items, FromDeployment), l.Continue, nil
+		case StatefulSet:
+			l, err := apps.StatefulSets(ns).List(ctx, o)
+			if err != nil {
+				return nil, "", err
+			}
+			return convert(l.Items, FromStatefulSet), l.Continue, nil
+		case DaemonSet:
+			l, err := apps.DaemonSets(ns).List(ctx, o)
+			if err != nil {
+				return nil, "", err
+			}
+			return convert(l.Items, FromDaemonSet), l.Continue, nil
+		}
+		return nil, "", NewError(CodeInvalidInput, kind+" cannot be listed as a workload", "")
+	})
+	return all, err
+}
+
+func convert[T any](items []T, f func(*T) *Workload) []*Workload {
+	out := make([]*Workload, len(items))
+	for i := range items {
+		out[i] = f(&items[i])
+	}
+	return out
+}

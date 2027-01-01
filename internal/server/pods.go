@@ -238,20 +238,29 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 	if err := t.client.Require(ctx, kube.PodsGet(ns)); err != nil {
 		return out, err
 	}
-	api := t.client.API
-	pod, err := api.CoreV1().Pods(ns).Get(ctx, in.Pod, metav1.GetOptions{})
+	pod, err := t.client.API.CoreV1().Pods(ns).Get(ctx, in.Pod, metav1.GetOptions{})
 	if err != nil {
 		return out, err
 	}
 	out.Pod = summarize(pod)
+	data := t.collectPod(ctx, pod, &out.Gaps)
+	out.Workload = t.topOwner(ctx, pod, &out.Gaps)
+	out.Findings = append(out.Findings, redactFindings(diagnose.Diagnose(data))...)
+	return out, nil
+}
+
+// collectPod gathers what the pod rules need. What cannot be read becomes a
+// gap.
+func (t *tools) collectPod(ctx context.Context, pod *corev1.Pod, g *gaps) diagnose.Input {
+	api, ns := t.client.API, pod.Namespace
 	data := diagnose.Input{Now: time.Now(), Pod: pod, Claims: map[string]*corev1.PersistentVolumeClaim{}, Logs: map[string]string{}}
 
-	out.Gaps.try(ctx, t.client, "events", kube.EventsList(ns), func() (err error) {
+	g.try(ctx, t.client, "events", kube.EventsList(ns), func() (err error) {
 		data.Events, _, err = t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: "Pod", Name: pod.Name, UID: string(pod.UID)})
 		return err
 	})
 	if pod.Spec.NodeName != "" {
-		out.Gaps.try(ctx, t.client, "node", kube.NodesGet(), func() (err error) {
+		g.try(ctx, t.client, "node", kube.NodesGet(), func() (err error) {
 			data.Node, err = api.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
 			return err
 		})
@@ -261,7 +270,7 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 			continue
 		}
 		name := v.PersistentVolumeClaim.ClaimName
-		out.Gaps.try(ctx, t.client, "volume claim "+name, kube.PVCsGet(ns), func() error {
+		g.try(ctx, t.client, "volume claim "+name, kube.PVCsGet(ns), func() error {
 			pvc, err := api.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				pvc, err = nil, nil
@@ -279,32 +288,50 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 		}
 		lines := int64(50)
 		opts := corev1.PodLogOptions{Container: s.Name, TailLines: &lines, Previous: current == nil}
-		out.Gaps.try(ctx, t.client, "logs of "+s.Name, kube.PodLogs(ns), func() error {
+		g.try(ctx, t.client, "logs of "+s.Name, kube.PodLogs(ns), func() error {
 			logs, err := t.client.PodLogs(ctx, ns, pod.Name, opts)
 			data.Logs[s.Name] = logs.Text
 			return err
 		})
 	}
+	if diagnose.ExtendedShortage(pod) {
+		g.try(ctx, t.client, "nodes", kube.NodesList(), func() error {
+			l, err := api.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+			if err == nil {
+				data.Nodes = l.Items
+			}
+			return err
+		})
+	}
+	return data
+}
+
+// topOwner names the workload a pod belongs to, such as Deployment/web.
+func (t *tools) topOwner(ctx context.Context, pod *corev1.Pod, g *gaps) (name string) {
+	api, ns := t.client.API, pod.Namespace
 	if o := metav1.GetControllerOf(pod); o != nil {
-		out.Workload = o.Kind + "/" + o.Name
+		name = o.Kind + "/" + o.Name
 		if o.Kind == "ReplicaSet" {
-			out.Gaps.try(ctx, t.client, "owning deployment", kube.ReplicaSetsGet(ns), func() error {
+			g.try(ctx, t.client, "owning deployment", kube.ReplicaSetsGet(ns), func() error {
 				rs, err := api.AppsV1().ReplicaSets(ns).Get(ctx, o.Name, metav1.GetOptions{})
 				if err == nil {
 					if d := metav1.GetControllerOf(rs); d != nil {
-						out.Workload = d.Kind + "/" + d.Name
+						name = d.Kind + "/" + d.Name
 					}
 				}
 				return err
 			})
 		}
 	}
-	for _, f := range diagnose.Diagnose(data) {
-		f.Summary = kube.Redact(f.Summary)
-		for i := range f.Evidence {
-			f.Evidence[i] = kube.Redact(f.Evidence[i])
+	return name
+}
+
+func redactFindings(fs []diagnose.Finding) []diagnose.Finding {
+	for i := range fs {
+		fs[i].Summary = kube.Redact(fs[i].Summary)
+		for j := range fs[i].Evidence {
+			fs[i].Evidence[j] = kube.Redact(fs[i].Evidence[j])
 		}
-		out.Findings = append(out.Findings, f)
 	}
-	return out, nil
+	return fs
 }

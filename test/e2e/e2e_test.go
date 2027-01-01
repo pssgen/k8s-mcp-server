@@ -67,7 +67,7 @@ func setup(m *testing.M) int {
 		return fail("build: "+string(out), err)
 	}
 	for _, args := range [][]string{
-		{"apply", "-f", "../../deploy/rbac-readonly.yaml", "-f", "testdata/broken.yaml", "-f", "testdata/crd.yaml", "-f", metricsServer},
+		{"apply", "-f", "../../deploy/rbac-readonly.yaml", "-f", "testdata/broken.yaml", "-f", "testdata/paths.yaml", "-f", "testdata/crd.yaml", "-f", metricsServer},
 		{"wait", "--for=condition=Established", "crd/widgets.e2e.example.com", "--timeout=30s"},
 		{"apply", "-f", "testdata/widget.yaml"},
 		// kind's kubelets use self-signed certificates.
@@ -285,6 +285,111 @@ func TestDiagnoseBrokenPods(t *testing.T) {
 				return ""
 			})
 		})
+	}
+}
+
+// topCause waits until a diagnosis ranks cause first and its output contains
+// text. An empty cause means no findings.
+func topCause(t *testing.T, c *mcp.ClientSession, tool string, args map[string]any, cause, contains string) {
+	t.Helper()
+	eventually(t, 90*time.Second, func() string {
+		out, text, isErr := call(t, c, tool, args)
+		if strings.Contains(text, `"code":"invalid_input"`) || strings.Contains(text, `"code":"internal_error"`) {
+			t.Fatalf("%s %v: %s", tool, args, text) // waiting cannot help
+		}
+		f, _ := out["findings"].([]any)
+		if isErr || out["gaps"] != nil || !strings.Contains(text, contains) || cause == "" && len(f) != 0 ||
+			cause != "" && (len(f) == 0 || f[0].(map[string]any)["cause"] != cause) {
+			return fmt.Sprintf("%s %v: want %q first with %q and no gaps, got %s", tool, args, cause, contains, text)
+		}
+		return ""
+	})
+}
+
+func TestDiagnoseWorkloads(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	for _, tt := range []struct{ kind, namespace, name, cause, contains string }{
+		{"Deployment", ns, "healthy", "", `"healthy":true`},
+		{"DaemonSet", ns, "agent", "", `"healthy":true`},
+		{"CronJob", ns, "nightly", "", `"healthy":true`},
+		{"Deployment", ns, "crash", "CrashLoopBackOff", `"affected_pods":1`},
+		{"Job", ns, "failed-job", "ContainerFailed", `"cause":"JobFailed"`},
+		{"Deployment", "mcp-e2e-limits", "greedy", "QuotaExceeded", "small"},
+		{"Deployment", "mcp-e2e-strict", "rootful", "PodSecurityViolation", "runAsNonRoot"},
+		{"Deployment", ns, "always-full", "DisruptionBudgetBlocksDrain", `"healthy":true`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			topCause(t, c, "diagnose_workload", map[string]any{"kind": tt.kind, "namespace": tt.namespace, "name": tt.name}, tt.cause, tt.contains)
+		})
+	}
+	t.Run("dns in the log", func(t *testing.T) {
+		t.Parallel()
+		topCause(t, c, "diagnose_pod_failure", map[string]any{"pod": "bad-dns"}, "CrashLoopBackOff", "DNS lookup of nope.invalid")
+	})
+}
+
+func TestDiagnoseServices(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	for _, tt := range []struct{ kind, name, cause, contains string }{
+		{"Service", "healthy-typo", "SelectorMatchesNoPods", "app=healthy"},
+		{"Service", "bad-port", "TargetPortMissing", "named \\\"web\\\""},
+		{"Service", "crash", "CrashLoopBackOff", "NoReadyPods"},
+		{"Service", "db", "BlockedByNetworkPolicy", "deny-db"},
+		{"Service", "good", "IngressClassMissing", "endpoints are ready"},
+		{"Ingress", "front", "IngressClassMissing", "absent"},
+		{"Ingress", "lost", "BackendServiceMissing", "gone"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			topCause(t, c, "diagnose_service", map[string]any{"kind": tt.kind, "name": tt.name}, tt.cause, tt.contains)
+		})
+	}
+	t.Run("coredns", func(t *testing.T) {
+		t.Parallel()
+		topCause(t, c, "diagnose_service", map[string]any{"namespace": "kube-system", "name": "kube-dns"}, "", "looks intact")
+	})
+}
+
+func TestWhatChanged(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := kubectl(args...); err != nil {
+			t.Fatal(out)
+		}
+	}
+	run("delete", "deploy", "changing", "-n", ns, "--ignore-not-found")
+	run("create", "deploy", "changing", "-n", ns, "--image=busybox:1.37", "--", "sleep", "100000")
+	run("rollout", "status", "deploy/changing", "-n", ns, "--timeout=60s")
+	time.Sleep(1100 * time.Millisecond) // timestamps have whole seconds
+	run("set", "env", "deploy/changing", "-n", ns, "MODE=slow", "DB_PASS=hunter2")
+	run("rollout", "status", "deploy/changing", "-n", ns, "--timeout=60s")
+	time.Sleep(1100 * time.Millisecond)
+	run("set", "image", "deploy/changing", "-n", ns, "*=registry.k8s.io/pause:no-such-tag")
+	eventually(t, time.Minute, func() string {
+		out, text, isErr := call(t, c, "what_changed", map[string]any{"name": "changing"})
+		trigger, _ := out["likely_trigger"].(map[string]any)
+		if isErr || out["gaps"] != nil || trigger == nil || trigger["type"] != "rollout" || !strings.Contains(fmt.Sprint(trigger["diff"]), "to:registry.k8s.io/pause:no-such-tag") {
+			return "the bad image is not named as the trigger: " + text
+		}
+		if !strings.Contains(text, `env[MODE]`) || !strings.Contains(text, "first rollout") {
+			return "the earlier rollouts are missing: " + text
+		}
+		return ""
+	})
+	run("rollout", "undo", "deploy/changing", "-n", ns)
+	eventually(t, 30*time.Second, func() string {
+		if _, text, _ := call(t, c, "what_changed", map[string]any{"name": "changing"}); !strings.Contains(text, "rolled back") {
+			return "the rollback is missing: " + text
+		}
+		return ""
+	})
+	if _, text, isErr := call(t, c, "what_changed", nil); isErr || !strings.Contains(text, `"type":"config"`) {
+		t.Errorf("namespace timeline: %s", text)
 	}
 }
 

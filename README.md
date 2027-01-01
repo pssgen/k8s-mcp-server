@@ -2,7 +2,7 @@
 
 An [MCP](https://modelcontextprotocol.io) server that lets AI agents see, diagnose and safely fix Kubernetes clusters. It is one Go binary built on client-go, and it is read-only unless you unlock specific namespaces.
 
-- **Diagnosis, not just data.** `cluster_overview` ranks what is wrong right now. `diagnose_pod_failure` turns status, events, logs, volumes and node state into ranked causes with evidence and a suggested fix.
+- **Root causes, not just data.** `cluster_overview` ranks what is wrong right now. The diagnosis tools follow a workload or a service to the cause, and answer with evidence and a suggested fix. `what_changed` shows what happened just before.
 - **The whole cluster.** Every resource type works, including custom resources, across all the clusters in your kubeconfig. Secrets are always refused.
 - **RBAC-aware.** Every call checks access first. A denial names the exact missing verb and resource, and optional data that cannot be read is listed under `gaps`.
 - **Controlled remediation.** Changes are off by default, limited to named namespaces, and need a preview followed by a confirmation.
@@ -40,7 +40,10 @@ No flags are needed. The server starts from your current kubeconfig context, can
 | Tool | What it does |
 | --- | --- |
 | `cluster_overview` | What is wrong right now, worst first: nodes, workloads, jobs, storage, warnings |
-| `diagnose_pod_failure` | Ranked causes for a failing pod |
+| `diagnose_workload` | Why a Deployment, StatefulSet, DaemonSet, Job or CronJob misbehaves, root cause first |
+| `diagnose_service` | Where traffic to a Service or Ingress breaks, step by step |
+| `what_changed` | Rollouts and their differences, edits, scaling and warnings, with the likely trigger of a failure |
+| `diagnose_pod_failure` | Ranked causes for a single failing pod |
 | `list_pods` | Pods with status, readiness, restarts and owner |
 | `get_pod_logs` | The last lines of a container's log, including the previous run |
 | `describe_workload` | A Deployment, StatefulSet, DaemonSet, Job or CronJob: rollout, revisions, unhealthy pods, events |
@@ -52,7 +55,13 @@ No flags are needed. The server starts from your current kubeconfig context, can
 | `list_clusters` | The clusters in your kubeconfig, when there are several |
 | `restart_workload`, `scale_workload`, `delete_pod` | Only with `--enable-remediation` |
 
-The diagnosis recognizes crash loops, OOM kills, image pull errors, unschedulable pods (including GPU shortages), missing ConfigMaps or Secrets, failing probes, unbound volumes, mount failures, start errors, sandbox failures, evictions and unready nodes.
+The diagnosis recognizes:
+
+- **Pods:** crash loops (with common errors read from the log, such as failed DNS lookups, refused connections and expired certificates), OOM kills, image pulls, scheduling and GPU shortages, missing ConfigMaps or Secrets, probes, volumes, evictions, unready nodes and stuck deletions
+- **Workloads:** quota, LimitRange, admission webhooks, Pod Security, missing service accounts, stuck or paused rollouts, autoscalers, disruption budgets, failed or skipped jobs
+- **Traffic:** ingress class, backends and certificates, Gateway API routes, load balancers, ports, selectors, endpoints, network policies and cluster DNS
+
+It reads configuration and status. It does not send test traffic, so a fault inside an application can remain invisible.
 
 ## Security notes
 
