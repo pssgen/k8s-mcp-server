@@ -85,6 +85,13 @@ func connect(t *testing.T, cfg config.Config, denied ...string) (*mcp.ClientSess
 
 func connectTo(t *testing.T, cfg config.Config, others []*kube.Client, denied ...string) (*mcp.ClientSession, *fake.Clientset) {
 	t.Helper()
+	return connectAs(t, cfg, others, nil, "", denied...)
+}
+
+// connectAs chooses how the client answers questions to the user, and the
+// protocol version it speaks.
+func connectAs(t *testing.T, cfg config.Config, others []*kube.Client, client *mcp.ClientOptions, protocol string, denied ...string) (*mcp.ClientSession, *fake.Clientset) {
+	t.Helper()
 	api := fake.NewClientset(objects()...)
 	api.PrependReactor("create", "selfsubjectaccessreviews", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		r := a.(k8stesting.CreateAction).GetObject().(*authv1.SelfSubjectAccessReview).DeepCopy()
@@ -124,7 +131,7 @@ func connectTo(t *testing.T, cfg config.Config, others []*kube.Client, denied ..
 	if _, err := s.Connect(t.Context(), st, nil); err != nil {
 		t.Fatal(err)
 	}
-	c, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(t.Context(), ct, nil)
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, client).Connect(t.Context(), ct, &mcp.ClientSessionOptions{ProtocolVersion: protocol})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,12 +166,14 @@ func toolNames(t *testing.T, c *mcp.ClientSession) []string {
 	var names []string
 	for _, x := range r.Tools {
 		names = append(names, x.Name)
-		if changes := slices.Contains([]string{"restart_workload", "scale_workload", "delete_pod"}, x.Name); x.Annotations.ReadOnlyHint == changes {
+		if changes := slices.Contains(changing, x.Name); x.Annotations.ReadOnlyHint == changes {
 			t.Errorf("%s has the wrong readOnlyHint", x.Name)
 		}
 	}
 	return names
 }
+
+var changing = []string{"restart_workload", "scale_workload", "delete_pod", "rollback_workload", "set_image", "set_resources", "cordon_node", "uncordon_node", "drain_node"}
 
 func TestRemediationToolsAreOptIn(t *testing.T) {
 	c, _ := connect(t, config.Config{})
@@ -172,8 +181,12 @@ func TestRemediationToolsAreOptIn(t *testing.T) {
 		t.Errorf("default tools = %v", n)
 	}
 	c, _ = connect(t, config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}})
-	if n := toolNames(t, c); len(n) != 17 {
+	if n := toolNames(t, c); len(n) != 20 || slices.Contains(n, "drain_node") {
 		t.Errorf("tools with remediation = %v", n)
+	}
+	c, _ = connect(t, config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}, EnableNodeActions: true})
+	if n := toolNames(t, c); len(n) != 23 {
+		t.Errorf("tools with node actions = %v", n)
 	}
 }
 

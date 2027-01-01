@@ -75,6 +75,7 @@ func setup(m *testing.M) int {
 			`[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=10250","--kubelet-insecure-tls","--kubelet-preferred-address-types=InternalIP","--metric-resolution=15s"]}]`},
 		// TestReadOnlyIdentity needs the remediation role to be absent.
 		{"delete", "rolebinding,role", "k8s-mcp-server-remediation", "-n", ns, "--ignore-not-found"},
+		{"delete", "clusterrolebinding,clusterrole", "k8s-mcp-server-nodes", "--ignore-not-found"},
 	} {
 		if out, err := kubectl(args...); err != nil {
 			return fail(out, err)
@@ -118,10 +119,15 @@ func (s *safeBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 
 func start(t *testing.T, args ...string) (*mcp.ClientSession, *safeBuffer) {
 	t.Helper()
+	return startAs(t, nil, args...)
+}
+
+func startAs(t *testing.T, client *mcp.ClientOptions, args ...string) (*mcp.ClientSession, *safeBuffer) {
+	t.Helper()
 	cmd := exec.Command(binary, append([]string{"--kubeconfig", scoped}, args...)...)
 	stderr := &safeBuffer{}
 	cmd.Stderr = stderr
-	c, err := mcp.NewClient(&mcp.Implementation{Name: "e2e"}, nil).Connect(context.Background(), &mcp.CommandTransport{Command: cmd}, nil)
+	c, err := mcp.NewClient(&mcp.Implementation{Name: "e2e"}, client).Connect(context.Background(), &mcp.CommandTransport{Command: cmd}, nil)
 	if err != nil {
 		t.Fatalf("connect: %v\n%s", err, stderr)
 	}
@@ -435,7 +441,7 @@ func TestUsage(t *testing.T) {
 			return "pod usage: " + text
 		}
 		nodes, text, isErr := call(t, c, "resource_usage", map[string]any{"of": "nodes"})
-		if isErr || nodes["matched"] != 1.0 || !strings.Contains(text, `"cpu_percent"`) {
+		if isErr || nodes["matched"] != 2.0 || !strings.Contains(text, `"cpu_percent"`) {
 			return "node usage: " + text
 		}
 		name := nodes["usage"].([]any)[0].(map[string]any)["name"]
@@ -468,7 +474,7 @@ func TestRemediation(t *testing.T) {
 	if out, err := kubectl("apply", "-n", ns, "-f", "../../deploy/rbac-remediation.yaml"); err != nil {
 		t.Fatal(out)
 	}
-	c, stderr := start(t, "--enable-remediation", "--remediation-namespaces="+ns)
+	c, stderr := start(t, "--enable-remediation", "--remediation-namespaces="+ns, "--watch-timeout=3s") // fixes_test.go covers watching
 	target := func(name string, extra map[string]any) map[string]any {
 		m := map[string]any{"namespace": ns, "name": name}
 		for k, v := range extra {

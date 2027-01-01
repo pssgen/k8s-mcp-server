@@ -26,6 +26,12 @@ func TestParse(t *testing.T) {
 		{"valid remediation", []string{"--enable-remediation", "--remediation-namespaces=app"}, false},
 		{"stray argument", []string{"oops"}, true},
 		{"zero max replicas", []string{"--max-replicas=0"}, true},
+		{"node actions alone", []string{"--enable-node-actions"}, true},
+		{"image prefixes alone", []string{"--image-prefixes=ghcr.io/acme"}, true},
+		{"image prefix with a tag", []string{"--enable-remediation", "--remediation-namespaces=app", "--image-prefixes=ghcr.io/acme/web:1"}, true},
+		{"image prefix wildcard", []string{"--enable-remediation", "--remediation-namespaces=app", "--image-prefixes=*"}, true},
+		{"everything", []string{"--enable-remediation", "--remediation-namespaces=app", "--enable-node-actions", "--image-prefixes=ghcr.io/acme,localhost:5000/x", "--watch-timeout=0"}, false},
+		{"negative watch", []string{"--watch-timeout=-1s"}, true},
 		{"zero timeout", []string{"--request-timeout=0s"}, true},
 	}
 	for _, tt := range tests {
@@ -92,5 +98,16 @@ func TestMayChange(t *testing.T) {
 	}
 	if err := c.CheckClusters(func(s string) bool { return s == "dev" }); err == nil {
 		t.Error("an unknown context must be reported")
+	}
+}
+
+func TestNodesNeedTheirOwnSwitch(t *testing.T) {
+	c, err := Parse([]string{"--enable-remediation", "--remediation-namespaces=app,prod/app"}, io.Discard)
+	if err != nil || c.MayChangeNodes("dev", "dev") {
+		t.Errorf("remediation alone must not allow node changes (%v)", err)
+	}
+	c.EnableNodeActions = true
+	if !c.MayChangeNodes("dev", "dev") || c.MayChangeNodes("prod", "dev") {
+		t.Error("node changes must cover the default cluster, and only that")
 	}
 }

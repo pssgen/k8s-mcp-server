@@ -42,6 +42,9 @@ type Workload struct {
 	Paused                             bool
 	Desired, Updated, Ready, Available int32
 	RolledOut                          bool
+	// Observed means the status describes the current spec. Settled means every
+	// wanted pod is available, whatever its revision.
+	Observed, Settled bool
 
 	Job     *batchv1.Job
 	CronJob *batchv1.CronJob
@@ -134,7 +137,9 @@ func FromDeployment(d *appsv1.Deployment) *Workload {
 	w := &Workload{ObjectMeta: d.ObjectMeta, Kind: Deployment, Selector: d.Spec.Selector, Template: d.Spec.Template,
 		Strategy: string(d.Spec.Strategy.Type), Paused: d.Spec.Paused,
 		Desired: orOne(d.Spec.Replicas), Updated: s.UpdatedReplicas, Ready: s.ReadyReplicas, Available: s.AvailableReplicas}
-	w.RolledOut = s.ObservedGeneration >= d.Generation && s.Replicas == w.Desired && w.Updated == w.Desired && w.Available == w.Desired
+	w.Observed = s.ObservedGeneration >= d.Generation
+	w.Settled = w.Observed && s.Replicas == w.Desired && w.Available == w.Desired
+	w.RolledOut = w.Settled && w.Updated == w.Desired
 	for _, x := range s.Conditions {
 		w.Conditions = append(w.Conditions, Condition{string(x.Type), string(x.Status), x.Reason, Redact(x.Message)})
 	}
@@ -152,7 +157,9 @@ func FromStatefulSet(d *appsv1.StatefulSet) *Workload {
 	if r := d.Spec.UpdateStrategy.RollingUpdate; r != nil && r.Partition != nil {
 		target = max(0, w.Desired-*r.Partition)
 	}
-	w.RolledOut = s.ObservedGeneration >= d.Generation && s.Replicas == w.Desired && w.Updated >= target && w.Available == w.Desired
+	w.Observed = s.ObservedGeneration >= d.Generation
+	w.Settled = w.Observed && s.Replicas == w.Desired && w.Available == w.Desired
+	w.RolledOut = w.Settled && w.Updated >= target
 	for _, x := range s.Conditions {
 		w.Conditions = append(w.Conditions, Condition{string(x.Type), string(x.Status), x.Reason, Redact(x.Message)})
 	}
@@ -165,7 +172,9 @@ func FromDaemonSet(d *appsv1.DaemonSet) *Workload {
 	w := &Workload{ObjectMeta: d.ObjectMeta, Kind: DaemonSet, Selector: d.Spec.Selector, Template: d.Spec.Template,
 		Strategy: string(d.Spec.UpdateStrategy.Type),
 		Desired:  s.DesiredNumberScheduled, Updated: s.UpdatedNumberScheduled, Ready: s.NumberReady, Available: s.NumberAvailable}
-	w.RolledOut = s.ObservedGeneration >= d.Generation && w.Updated == w.Desired && w.Available == w.Desired
+	w.Observed = s.ObservedGeneration >= d.Generation
+	w.Settled = w.Observed && w.Available == w.Desired
+	w.RolledOut = w.Settled && w.Updated == w.Desired
 	for _, x := range s.Conditions {
 		w.Conditions = append(w.Conditions, Condition{string(x.Type), string(x.Status), x.Reason, Redact(x.Message)})
 	}

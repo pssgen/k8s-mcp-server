@@ -5,7 +5,7 @@ An [MCP](https://modelcontextprotocol.io) server that lets AI agents see, diagno
 - **Root causes, not just data.** `cluster_overview` ranks what is wrong right now. The diagnosis tools follow a workload or a service to the cause, and answer with evidence and a suggested fix. `what_changed` shows what happened just before.
 - **The whole cluster.** Every resource type works, including custom resources, across all the clusters in your kubeconfig. Secrets are always refused.
 - **RBAC-aware.** Every call checks access first. A denial names the exact missing verb and resource, and optional data that cannot be read is listed under `gaps`.
-- **Controlled remediation.** Changes are off by default, limited to named namespaces, and need a preview followed by a confirmation.
+- **Fixes you approve.** Changes are off by default and limited to the namespaces you name. Where your client supports it, you approve each one in a prompt that the agent cannot answer. The server then watches whether the fix worked and offers the way back.
 
 ## Quick start
 
@@ -53,7 +53,16 @@ No flags are needed. The server starts from your current kubeconfig context, can
 | `list_resources`, `get_resource` | Any resource type, including custom resources |
 | `check_permissions` | Which tools the current identity can use, and what is missing |
 | `list_clusters` | The clusters in your kubeconfig, when there are several |
-| `restart_workload`, `scale_workload`, `delete_pod` | Only with `--enable-remediation` |
+
+With `--enable-remediation`, agents can also propose fixes:
+
+| Tool | What it does |
+| --- | --- |
+| `rollback_workload` | Return to an earlier revision, showing exactly which fields change |
+| `set_image` | Change a container's tag or digest; other repositories only if you allow them |
+| `set_resources` | Change CPU and memory requests and limits |
+| `restart_workload`, `scale_workload`, `delete_pod` | Rolling restart, replica count, replace one pod |
+| `cordon_node`, `uncordon_node`, `drain_node` | Only with `--enable-node-actions` as well; draining honors disruption budgets |
 
 The diagnosis recognizes:
 
@@ -70,12 +79,13 @@ It reads configuration and status. It does not send test traffic, so a fault ins
 - ConfigMaps and custom resources can be read, and may hold credentials under unremarkable names that redaction misses.
 - Likely credentials in logs, events, environment variables and arguments are redacted. This is pattern matching and will miss secrets that carry no marker, so restrict `pods/log` if your logs are sensitive.
 - Workloads write their own logs and events, which may try to instruct the agent. Outputs carry a notice that this text is untrusted, but that does not remove the risk.
+- Not every MCP client can ask you to approve a change. In the others, an agent can confirm its own preview. See [which clients ask](docs/configuration.md#who-approves-a-change) before you enable remediation.
 - `delete_pod` does not honor PodDisruptionBudgets; the preview says so.
 
 ## Going further
 
 - [Configuration](docs/configuration.md): choose a cluster, use a restricted identity, run in a container, and the full flag list
-- [Remediation](docs/configuration.md#remediation): let agents restart, scale or delete pods in the namespaces you choose
+- [Remediation](docs/configuration.md#remediation): let agents propose fixes in the namespaces you choose, and see who approves them
 - [Development](docs/development.md): tests and code layout
 
 ## License

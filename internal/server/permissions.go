@@ -30,11 +30,18 @@ type permissionsOutput struct {
 	Scope                 string       `json:"scope"`
 	RemediationEnabled    bool         `json:"remediation_enabled"`
 	RemediationNamespaces []string     `json:"remediation_namespaces,omitempty"`
+	Approval              string       `json:"approval,omitempty" jsonschema:"who approves changes when they come through this client"`
 	Tools                 []toolAccess `json:"tools" jsonschema:"list_resources and get_resource are left out because their access depends on the kind"`
 }
 
 func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (permissionsOutput, error) {
 	out := permissionsOutput{Identity: "unknown", Cluster: t.client.Name, RemediationEnabled: t.cfg.EnableRemediation, RemediationNamespaces: t.cfg.RemediationNamespaces}
+	if t.cfg.EnableRemediation {
+		out.Approval = "The agent confirms changes with a token, because this client cannot ask the user. Rely on the client's own tool prompts."
+		if t.asksUser {
+			out.Approval = "This client says it can ask the user, so every change waits for their answer there."
+		}
+	}
 	ns, err := t.scope(in.Namespace, in.AllNamespaces)
 	if err != nil {
 		return out, err
@@ -54,7 +61,7 @@ func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (perm
 	needs := []struct {
 		tool               string
 		required, optional perms
-		changes            bool
+		changes, node      bool
 	}{
 		{tool: "cluster_overview", optional: slices.Concat(perms{kube.PodsList(ns), kube.NodesList(), kube.PVCsList(ns), kube.EventsList(ns)}, work("list", "", append(rolling, kube.Job)...))},
 		{tool: "diagnose_workload", required: work("get", "", kube.Deployment), optional: slices.Concat(work("get", "", kube.StatefulSet, kube.DaemonSet, kube.Job, kube.CronJob),
@@ -75,6 +82,15 @@ func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (perm
 			optional: slices.Concat(work("get", "", rolling[1:]...), work("patch", "", rolling[1:]...)), changes: true},
 		{tool: "scale_workload", required: slices.Concat(work("get", "", kube.Deployment), work("update", "scale", kube.Deployment)),
 			optional: slices.Concat(work("get", "", kube.StatefulSet), work("update", "scale", kube.StatefulSet)), changes: true},
+		{tool: "rollback_workload", required: slices.Concat(work("get", "", kube.Deployment), work("patch", "", kube.Deployment), perms{kube.ReplicaSetsList(ns)}),
+			optional: slices.Concat(work("get", "", rolling[1:]...), work("patch", "", rolling[1:]...), perms{kube.RevisionsList(kube.StatefulSet, ns)}), changes: true},
+		{tool: "set_image", required: slices.Concat(work("get", "", kube.Deployment), work("patch", "", kube.Deployment), perms{kube.ReplicaSetsList(ns)}),
+			optional: slices.Concat(work("get", "", rolling[1:]...), work("patch", "", rolling[1:]...), perms{kube.RevisionsList(kube.StatefulSet, ns)}), changes: true},
+		{tool: "set_resources", required: slices.Concat(work("get", "", kube.Deployment), work("patch", "", kube.Deployment), perms{kube.ReplicaSetsList(ns)}),
+			optional: slices.Concat(work("get", "", rolling[1:]...), work("patch", "", rolling[1:]...), perms{kube.RevisionsList(kube.StatefulSet, ns)}), changes: true},
+		{tool: "cordon_node", required: perms{kube.NodesGet(), kube.NodesPatch()}, node: true},
+		{tool: "uncordon_node", required: perms{kube.NodesGet(), kube.NodesPatch()}, node: true},
+		{tool: "drain_node", required: perms{kube.NodesGet(), kube.NodesPatch(), kube.NodesList(), kube.PodsList(""), kube.PodsEvict(ns)}, node: true},
 		{tool: "delete_pod", required: perms{kube.PodsGet(ns), kube.PodsDelete(ns)}, changes: true},
 	}
 	var all perms
@@ -100,7 +116,7 @@ func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (perm
 	for _, n := range needs {
 		a := toolAccess{Tool: n.tool, Status: "available", MissingRequired: lacking(n.required), MissingOptional: lacking(n.optional)}
 		switch {
-		case n.changes && !t.cfg.MayChange(t.client.Name, t.clusters.Default(), ns):
+		case n.changes && !t.cfg.MayChange(t.client.Name, t.clusters.Default(), ns), n.node && !t.cfg.MayChangeNodes(t.client.Name, t.clusters.Default()):
 			a = toolAccess{Tool: n.tool, Status: "disabled"}
 		case len(a.MissingRequired) > 0:
 			a.Status = "denied"

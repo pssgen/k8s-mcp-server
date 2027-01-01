@@ -1,0 +1,39 @@
+# Workloads that the remediation tests break and repair.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: fixable, namespace: mcp-e2e}
+spec:
+  selector: {matchLabels: {app: fixable}}
+  template:
+    metadata: {labels: {app: fixable}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"]}]
+---
+# Needs about 30 MB, so 16Mi is too little and 256Mi is plenty.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hungry, namespace: mcp-e2e}
+spec:
+  selector: {matchLabels: {app: hungry}}
+  template:
+    metadata: {labels: {app: hungry}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: [sh, -c, "x=$(head -c 30000000 /dev/zero | tr '\\0' a); sleep 100000"]
+          resources: {requests: {memory: 16Mi}, limits: {memory: 16Mi}}
+---
+# Counts as ready at once, and crashes a few seconds later.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: late-crash, namespace: mcp-e2e}
+spec:
+  selector: {matchLabels: {app: late-crash}}
+  template:
+    metadata: {labels: {app: late-crash}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sh, -c, "sleep 5; exit 1"]}]

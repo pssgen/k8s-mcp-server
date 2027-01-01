@@ -154,6 +154,16 @@ func ReplicaSetsGet(ns string) Permission {
 func ReplicaSetsList(ns string) Permission {
 	return Permission{Verb: "list", Group: "apps", Resource: "replicasets", Namespace: ns}
 }
+func NodesPatch() Permission { return Permission{Verb: "patch", Resource: "nodes"} }
+func PodsEvict(ns string) Permission {
+	return Permission{Verb: "create", Resource: "pods", Subresource: "eviction", Namespace: ns}
+}
+func RevisionsList(kind, ns string) Permission {
+	if kind == Deployment {
+		return ReplicaSetsList(ns)
+	}
+	return Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}
+}
 func NodesList() Permission { return Permission{Verb: "list", Resource: "nodes"} }
 func PVCsList(ns string) Permission {
 	return Permission{Verb: "list", Resource: "persistentvolumeclaims", Namespace: ns}

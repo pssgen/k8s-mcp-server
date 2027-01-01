@@ -16,6 +16,7 @@ const (
 	CodeRefused      = "refused_by_policy"
 	CodeConflict     = "conflict"
 	CodeTokenInvalid = "confirmation_token_invalid"
+	CodeDeclined     = "declined_by_user"
 	CodeTimeout      = "timeout"
 	CodeUnavailable  = "not_available"
 	CodeCluster      = "cluster_error"

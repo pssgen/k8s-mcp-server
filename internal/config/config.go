@@ -22,6 +22,9 @@ type Config struct {
 	EnableRemediation     bool
 	RemediationNamespaces []string
 	MaxReplicas           int
+	ImagePrefixes         []string
+	EnableNodeActions     bool
+	WatchTimeout          time.Duration
 	RequestTimeout        time.Duration
 	ShowVersion           bool
 }
@@ -42,6 +45,11 @@ Allow changes (off by default):
   --remediation-namespaces A,B    namespaces they may touch (required); write
                                   CONTEXT/NAMESPACE for a cluster other than the default
   --max-replicas N                highest count to scale up to (default 50)
+  --image-prefixes A,B            other repositories set_image may switch to, such as
+                                  ghcr.io/acme (default: only new tags of the same one)
+  --enable-node-actions           also allow cordon, uncordon and drain, in the
+                                  default cluster only
+  --watch-timeout DURATION        how long to watch whether a change worked (default 45s)
 
 Advanced:
   --kubeconfig PATH               default: $KUBECONFIG, ~/.kube/config, then in-cluster
@@ -54,7 +62,7 @@ Docs: https://github.com/pssgen/k8s-mcp-server
 // which must not be stdout: stdout carries the MCP protocol.
 func Parse(args []string, out io.Writer) (Config, error) {
 	var c Config
-	var namespaces string
+	var namespaces, prefixes string
 	fs := flag.NewFlagSet("k8s-mcp-server", flag.ContinueOnError)
 	fs.SetOutput(out)
 	fs.StringVar(&c.Kubeconfig, "kubeconfig", "", "")
@@ -62,6 +70,9 @@ func Parse(args []string, out io.Writer) (Config, error) {
 	fs.BoolVar(&c.EnableRemediation, "enable-remediation", false, "")
 	fs.StringVar(&namespaces, "remediation-namespaces", "", "")
 	fs.IntVar(&c.MaxReplicas, "max-replicas", 50, "")
+	fs.StringVar(&prefixes, "image-prefixes", "", "")
+	fs.BoolVar(&c.EnableNodeActions, "enable-node-actions", false, "")
+	fs.DurationVar(&c.WatchTimeout, "watch-timeout", 45*time.Second, "")
 	fs.DurationVar(&c.RequestTimeout, "request-timeout", 30*time.Second, "")
 	fs.BoolVar(&c.ShowVersion, "version", false, "")
 	fs.Usage = func() { fmt.Fprint(out, usage) }
@@ -71,12 +82,18 @@ func Parse(args []string, out io.Writer) (Config, error) {
 	if fs.NArg() > 0 {
 		return Config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	for _, ns := range strings.Split(namespaces, ",") {
-		if ns = strings.TrimSpace(ns); ns != "" && !slices.Contains(c.RemediationNamespaces, ns) {
-			c.RemediationNamespaces = append(c.RemediationNamespaces, ns)
+	c.RemediationNamespaces, c.ImagePrefixes = list(namespaces), list(prefixes)
+	return c, c.validate()
+}
+
+// list splits a comma-separated flag, dropping blanks and repeats.
+func list(s string) (out []string) {
+	for _, x := range strings.Split(s, ",") {
+		if x = strings.TrimSpace(x); x != "" && !slices.Contains(out, x) {
+			out = append(out, x)
 		}
 	}
-	return c, c.validate()
+	return out
 }
 
 func (c Config) validate() error {
@@ -91,6 +108,20 @@ func (c Config) validate() error {
 	}
 	if !c.EnableRemediation && len(c.RemediationNamespaces) > 0 {
 		return errors.New("--remediation-namespaces has no effect without --enable-remediation")
+	}
+	if c.WatchTimeout < 0 || c.WatchTimeout > 30*time.Minute {
+		return errors.New("--watch-timeout must be between 0 and 30m")
+	}
+	if c.EnableNodeActions && !c.EnableRemediation {
+		return errors.New("--enable-node-actions requires --enable-remediation")
+	}
+	if !c.EnableRemediation && len(c.ImagePrefixes) > 0 {
+		return errors.New("--image-prefixes has no effect without --enable-remediation")
+	}
+	for _, p := range c.ImagePrefixes {
+		if strings.ContainsAny(p, "*? @") || strings.Contains(p[strings.LastIndexByte(p, '/')+1:], ":") && strings.Contains(p, "/") {
+			return fmt.Errorf("image prefix %q: write a registry or repository such as ghcr.io/acme, without a tag or wildcard", p)
+		}
 	}
 	for _, entry := range c.RemediationNamespaces {
 		_, ns := splitEntry(entry)
@@ -129,6 +160,13 @@ func (c Config) MayChange(cluster, defaultCluster, namespace string) bool {
 		}
 	}
 	return false
+}
+
+// MayChangeNodes reports whether nodes of a cluster may be changed. Nodes are
+// shared by every namespace, so they have a switch of their own, and it covers
+// the default cluster only.
+func (c Config) MayChangeNodes(cluster, defaultCluster string) bool {
+	return c.EnableRemediation && c.EnableNodeActions && cluster == defaultCluster
 }
 
 // CheckClusters fails if the allowlist names a context that is not available.

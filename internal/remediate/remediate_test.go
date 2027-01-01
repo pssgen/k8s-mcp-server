@@ -81,7 +81,7 @@ func setup(t *testing.T) *fixture {
 	f.api.PrependReactor("update", "statefulsets", write(&autoscalingv1.Scale{}))
 	f.api.PrependReactor("delete", "pods", write(nil))
 	f.Manager = New(kube.NewClusters(&kube.Client{Name: "dev", API: f.api}, &kube.Client{Name: "prod", API: f.api}),
-		config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}, MaxReplicas: 50}, slog.New(slog.NewJSONHandler(f.audit, nil)))
+		config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}, MaxReplicas: 50, RequestTimeout: 10 * time.Second, WatchTimeout: 50 * time.Millisecond}, slog.New(slog.NewJSONHandler(f.audit, nil)))
 	f.Manager.now = func() time.Time { return f.clock }
 	return f
 }

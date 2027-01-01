@@ -1,0 +1,41 @@
+# Pods for the drain test: one may move, one is protected by its budget, and
+# one has no controller.
+apiVersion: v1
+kind: Namespace
+metadata: {name: mcp-e2e-drain}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: movable, namespace: mcp-e2e-drain}
+spec:
+  selector: {matchLabels: {app: movable}}
+  template:
+    metadata: {labels: {app: movable}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: guarded, namespace: mcp-e2e-drain}
+spec:
+  selector: {matchLabels: {app: guarded}}
+  template:
+    metadata: {labels: {app: guarded}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"]}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: guarded, namespace: mcp-e2e-drain}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: guarded}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: single, namespace: mcp-e2e-drain}
+spec:
+  terminationGracePeriodSeconds: 1
+  containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"]}]
