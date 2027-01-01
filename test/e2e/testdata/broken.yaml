@@ -133,3 +133,59 @@ spec:
       livenessProbe: {exec: {command: [test, -f, /s/ok]}, periodSeconds: 2, failureThreshold: 1, initialDelaySeconds: 1}
       volumeMounts: [{name: s, mountPath: /s}]
   volumes: [{name: s, emptyDir: {}}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: db, namespace: mcp-e2e}
+spec:
+  replicas: 1
+  serviceName: db
+  selector: {matchLabels: {app: db}}
+  template:
+    metadata: {labels: {app: db}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"], resources: {limits: {cpu: 100m, memory: 64Mi}}}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: agent, namespace: mcp-e2e}
+spec:
+  selector: {matchLabels: {app: agent}}
+  template:
+    metadata: {labels: {app: agent}}
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers: [{name: app, image: "busybox:1.37", command: [sleep, "100000"]}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: failed-job, namespace: mcp-e2e}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: app, image: "busybox:1.37", command: [sh, -c, "exit 1"]}]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly, namespace: mcp-e2e}
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{name: app, image: "busybox:1.37"}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: settings, namespace: mcp-e2e}
+data: {mode: fast, db_password: hunter2}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: creds, namespace: mcp-e2e}
+stringData: {password: hunter2}

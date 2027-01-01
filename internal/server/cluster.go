@@ -6,12 +6,9 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -43,6 +40,7 @@ func summarizeEvents(events []corev1.Event, limit int) []eventSummary {
 }
 
 type eventsInput struct {
+	ClusterArg
 	Namespace     string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
 	AllNamespaces bool   `json:"all_namespaces,omitempty" jsonschema:"search every namespace"`
 	Kind          string `json:"kind,omitempty" jsonschema:"only events about this kind, e.g. Pod or PersistentVolumeClaim"`
@@ -87,14 +85,8 @@ func (t *tools) inspectEvents(ctx context.Context, in eventsInput) (eventsOutput
 }
 
 type nodeInput struct {
+	ClusterArg
 	Name string `json:"name" jsonschema:"node name"`
-}
-
-type condition struct {
-	Type    string `json:"type"`
-	Status  string `json:"status"`
-	Reason  string `json:"reason,omitempty"`
-	Message string `json:"message,omitempty"`
 }
 
 type nodeResource struct {
@@ -103,29 +95,30 @@ type nodeResource struct {
 	Allocatable      string `json:"allocatable"`
 	Requested        string `json:"requested,omitempty" jsonschema:"sum of requests of the pods on the node"`
 	RequestedPercent int64  `json:"requested_percent,omitempty" jsonschema:"requested as a share of allocatable"`
+	Used             string `json:"used,omitempty" jsonschema:"current use, if metrics-server is installed"`
 }
 
 type nodeOutput struct {
-	Notice         string         `json:"notice"`
-	Name           string         `json:"name"`
-	Healthy        bool           `json:"healthy"`
-	Problems       []string       `json:"problems,omitempty"`
-	Schedulable    bool           `json:"schedulable"`
-	KubeletVersion string         `json:"kubelet_version"`
-	OS             string         `json:"os"`
-	Architecture   string         `json:"architecture"`
-	Age            string         `json:"age"`
-	Conditions     []condition    `json:"conditions"`
-	Taints         []string       `json:"taints,omitempty"`
-	Resources      []nodeResource `json:"resources"`
-	PodCount       int            `json:"pod_count"`
-	UnhealthyPods  []podSummary   `json:"unhealthy_pods,omitempty"`
-	Events         []eventSummary `json:"events,omitempty"`
-	Gaps           gaps           `json:"gaps,omitempty"`
+	Notice         string           `json:"notice"`
+	Name           string           `json:"name"`
+	Healthy        bool             `json:"healthy"`
+	Problems       []string         `json:"problems,omitempty"`
+	Schedulable    bool             `json:"schedulable"`
+	KubeletVersion string           `json:"kubelet_version"`
+	OS             string           `json:"os"`
+	Architecture   string           `json:"architecture"`
+	Age            string           `json:"age"`
+	Conditions     []kube.Condition `json:"conditions"`
+	Taints         []string         `json:"taints,omitempty"`
+	Resources      []nodeResource   `json:"resources"`
+	PodCount       int              `json:"pod_count"`
+	UnhealthyPods  []podSummary     `json:"unhealthy_pods,omitempty"`
+	Events         []eventSummary   `json:"events,omitempty"`
+	Gaps           gaps             `json:"gaps,omitempty"`
 }
 
 func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, error) {
-	out := nodeOutput{Notice: untrusted, Conditions: []condition{}, Resources: []nodeResource{}}
+	out := nodeOutput{Notice: untrusted, Conditions: []kube.Condition{}, Resources: []nodeResource{}}
 	if in.Name == "" {
 		return out, kube.NewError(kube.CodeInvalidInput, "name is required", "list_pods shows which node each pod runs on.")
 	}
@@ -138,18 +131,10 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 	}
 	out.Name, out.Schedulable, out.Age = n.Name, !n.Spec.Unschedulable, age(n.CreationTimestamp)
 	out.KubeletVersion, out.OS, out.Architecture = n.Status.NodeInfo.KubeletVersion, n.Status.NodeInfo.OSImage, n.Status.NodeInfo.Architecture
-	sawReady := false
 	for _, c := range n.Status.Conditions {
-		out.Conditions = append(out.Conditions, condition{string(c.Type), string(c.Status), c.Reason, kube.Redact(c.Message)})
-		// Ready should be True; every other condition reports trouble.
-		sawReady = sawReady || c.Type == corev1.NodeReady
-		if c.Type == corev1.NodeReady && c.Status != corev1.ConditionTrue || c.Type != corev1.NodeReady && c.Status == corev1.ConditionTrue {
-			out.Problems = append(out.Problems, fmt.Sprintf("%s=%s: %s", c.Type, c.Status, kube.Redact(c.Message)))
-		}
+		out.Conditions = append(out.Conditions, kube.Condition{Type: string(c.Type), Status: string(c.Status), Reason: c.Reason, Message: kube.Redact(c.Message)})
 	}
-	if !sawReady {
-		out.Problems = append(out.Problems, "the node reports no Ready condition")
-	}
+	_, out.Problems = nodeProblems(n)
 	out.Healthy = len(out.Problems) == 0
 	for _, x := range n.Spec.Taints {
 		out.Taints = append(out.Taints, x.ToString())
@@ -185,9 +170,17 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 		counted = !incomplete
 		return nil
 	})
+	used := map[corev1.ResourceName]string{}
+	out.Gaps.try(ctx, t.client, "current usage", kube.MetricsPermission("get", "nodes", ""), func() error {
+		u, err := t.client.NodeUsage(ctx, n.Name)
+		if err == nil {
+			used[corev1.ResourceCPU], used[corev1.ResourceMemory] = formatCPU(u.CPU), formatMemory(u.Memory)
+		}
+		return err
+	})
 	for _, name := range append(names, corev1.ResourcePods) {
 		capacity, alloc := n.Status.Capacity[name], n.Status.Allocatable[name]
-		r := nodeResource{Resource: string(name), Capacity: capacity.String(), Allocatable: alloc.String()}
+		r := nodeResource{Resource: string(name), Capacity: capacity.String(), Allocatable: alloc.String(), Used: used[name]}
 		if req := requested[name]; counted {
 			r.Requested = req.String()
 			if a := alloc.MilliValue(); a > 0 {
@@ -237,270 +230,21 @@ func addRequests(total corev1.ResourceList, p *corev1.Pod, names []corev1.Resour
 	total[corev1.ResourcePods] = pods
 }
 
-type deploymentInput struct {
-	Namespace string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
-	Name      string `json:"name" jsonschema:"deployment name"`
-}
-
-type replicaCounts struct {
-	Desired   int32 `json:"desired"`
-	Updated   int32 `json:"updated"`
-	Ready     int32 `json:"ready"`
-	Available int32 `json:"available"`
-}
-
-type containerSummary struct {
-	Name     string            `json:"name"`
-	Init     bool              `json:"init,omitempty"`
-	Image    string            `json:"image"`
-	Command  []string          `json:"command,omitempty"`
-	Env      []string          `json:"env,omitempty" jsonschema:"each entry is NAME=value or NAME and where its value comes from; likely credentials are redacted"`
-	Requests map[string]string `json:"requests,omitempty"`
-	Limits   map[string]string `json:"limits,omitempty"`
-	Probes   []string          `json:"probes,omitempty"`
-}
-
-type revision struct {
-	Revision   string `json:"revision"`
-	ReplicaSet string `json:"replica_set"`
-	Replicas   int32  `json:"replicas"`
-	Ready      int32  `json:"ready"`
-	Age        string `json:"age"`
-}
-
-type deploymentOutput struct {
-	Notice        string             `json:"notice"`
-	Namespace     string             `json:"namespace"`
-	Name          string             `json:"name"`
-	RolledOut     bool               `json:"rolled_out" jsonschema:"true if every desired replica is updated and available"`
-	Paused        bool               `json:"paused,omitempty"`
-	Strategy      string             `json:"strategy"`
-	Age           string             `json:"age"`
-	Selector      string             `json:"selector"`
-	Replicas      replicaCounts      `json:"replicas"`
-	Conditions    []condition        `json:"conditions"`
-	Containers    []containerSummary `json:"containers"`
-	Revisions     []revision         `json:"revisions,omitempty" jsonschema:"newest first, at most 5"`
-	UnhealthyPods []podSummary       `json:"unhealthy_pods,omitempty"`
-	Events        []eventSummary     `json:"events,omitempty"`
-	Gaps          gaps               `json:"gaps,omitempty"`
-}
-
-func (t *tools) describeDeployment(ctx context.Context, in deploymentInput) (deploymentOutput, error) {
-	ns := t.namespace(in.Namespace)
-	out := deploymentOutput{Notice: untrusted, Namespace: ns, Name: in.Name, Conditions: []condition{}, Containers: []containerSummary{}}
-	if in.Name == "" {
-		return out, kube.NewError(kube.CodeInvalidInput, "name is required", "")
-	}
-	if err := t.client.Require(ctx, kube.DeploymentsGet(ns)); err != nil {
-		return out, err
-	}
-	d, err := t.client.API.AppsV1().Deployments(ns).Get(ctx, in.Name, metav1.GetOptions{})
-	if err != nil {
-		return out, err
-	}
-	desired := int32(1)
-	if d.Spec.Replicas != nil {
-		desired = *d.Spec.Replicas
-	}
-	out.Replicas = replicaCounts{desired, d.Status.UpdatedReplicas, d.Status.ReadyReplicas, d.Status.AvailableReplicas}
-	out.RolledOut = d.Status.ObservedGeneration >= d.Generation && d.Status.UpdatedReplicas == desired &&
-		d.Status.Replicas == desired && d.Status.AvailableReplicas == desired
-	out.Paused, out.Strategy, out.Age = d.Spec.Paused, string(d.Spec.Strategy.Type), age(d.CreationTimestamp)
-	out.Selector = metav1.FormatLabelSelector(d.Spec.Selector)
-	for _, c := range d.Status.Conditions {
-		out.Conditions = append(out.Conditions, condition{string(c.Type), string(c.Status), c.Reason, kube.Redact(c.Message)})
-	}
-	for _, c := range d.Spec.Template.Spec.InitContainers {
-		s := summarizeContainer(c)
-		s.Init = true
-		out.Containers = append(out.Containers, s)
-	}
-	for _, c := range d.Spec.Template.Spec.Containers {
-		out.Containers = append(out.Containers, summarizeContainer(c))
-	}
-
-	owned := map[string]bool{}
-	out.Gaps.try(ctx, t.client, "revisions", kube.ReplicaSetsList(ns), func() error {
-		sets, err := t.client.API.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{LabelSelector: out.Selector})
-		if err != nil {
-			return err
+// nodeProblems explains what is wrong with a node, if anything.
+func nodeProblems(n *corev1.Node) (ready bool, problems []string) {
+	for _, c := range n.Status.Conditions {
+		// Ready should be True; every other condition reports trouble.
+		good := corev1.ConditionFalse
+		if c.Type == corev1.NodeReady {
+			good = corev1.ConditionTrue
+			ready = c.Status == good
 		}
-		mine := slices.DeleteFunc(sets.Items, func(rs appsv1.ReplicaSet) bool { return !metav1.IsControlledBy(&rs, d) })
-		number := func(rs appsv1.ReplicaSet) int {
-			n, _ := strconv.Atoi(rs.Annotations["deployment.kubernetes.io/revision"])
-			return n
-		}
-		slices.SortFunc(mine, func(a, b appsv1.ReplicaSet) int { return cmp.Compare(number(b), number(a)) })
-		for i, rs := range mine {
-			owned[string(rs.UID)] = true
-			if i < 5 {
-				out.Revisions = append(out.Revisions, revision{strconv.Itoa(number(rs)), rs.Name, rs.Status.Replicas, rs.Status.ReadyReplicas, age(rs.CreationTimestamp)})
-			}
-		}
-		return nil
-	})
-	// Without the ReplicaSets, ownership of the pods cannot be established.
-	if len(owned) > 0 {
-		out.Gaps.try(ctx, t.client, "pods", kube.PodsList(ns), func() error {
-			pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: out.Selector})
-			for i := range pods {
-				o := metav1.GetControllerOf(&pods[i])
-				if s := summarize(&pods[i]); o != nil && owned[string(o.UID)] && !s.Healthy && len(out.UnhealthyPods) < 20 {
-					out.UnhealthyPods = append(out.UnhealthyPods, s)
-				}
-			}
-			return err
-		})
-	}
-	out.Gaps.try(ctx, t.client, "events", kube.EventsList(ns), func() error {
-		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: "Deployment", Name: d.Name})
-		out.Events = summarizeEvents(events, 10)
-		return err
-	})
-	return out, nil
-}
-
-func summarizeContainer(c corev1.Container) containerSummary {
-	s := containerSummary{Name: c.Name, Image: c.Image, Requests: quantities(c.Resources.Requests), Limits: quantities(c.Resources.Limits),
-		Command: kube.RedactArgs(append(slices.Clone(c.Command), c.Args...))}
-	for _, e := range c.Env {
-		s.Env = append(s.Env, describeEnv(e))
-	}
-	for _, f := range c.EnvFrom {
-		switch {
-		case f.SecretRef != nil:
-			s.Env = append(s.Env, "all keys of Secret "+f.SecretRef.Name)
-		case f.ConfigMapRef != nil:
-			s.Env = append(s.Env, "all keys of ConfigMap "+f.ConfigMapRef.Name)
+		if c.Status != good && (c.Type == corev1.NodeReady || c.Status == corev1.ConditionTrue) {
+			problems = append(problems, fmt.Sprintf("%s=%s: %s", c.Type, c.Status, kube.Redact(c.Message)))
 		}
 	}
-	for _, p := range []struct {
-		name  string
-		probe *corev1.Probe
-	}{{"startup", c.StartupProbe}, {"liveness", c.LivenessProbe}, {"readiness", c.ReadinessProbe}} {
-		if p.probe != nil {
-			s.Probes = append(s.Probes, p.name+": "+describeProbe(p.probe))
-		}
+	if !ready && len(problems) == 0 {
+		problems = append(problems, "the node reports no Ready condition")
 	}
-	return s
-}
-
-func describeEnv(e corev1.EnvVar) string {
-	if v := e.ValueFrom; v != nil {
-		switch {
-		case v.SecretKeyRef != nil:
-			return fmt.Sprintf("%s from Secret %s key %s", e.Name, v.SecretKeyRef.Name, v.SecretKeyRef.Key)
-		case v.ConfigMapKeyRef != nil:
-			return fmt.Sprintf("%s from ConfigMap %s key %s", e.Name, v.ConfigMapKeyRef.Name, v.ConfigMapKeyRef.Key)
-		case v.FieldRef != nil:
-			return fmt.Sprintf("%s from field %s", e.Name, v.FieldRef.FieldPath)
-		}
-		return e.Name + " from another source"
-	}
-	return e.Name + "=" + kube.RedactEnv(e.Name, e.Value)
-}
-
-func describeProbe(p *corev1.Probe) string {
-	what := "custom"
-	switch {
-	case p.HTTPGet != nil:
-		what = fmt.Sprintf("HTTP GET :%s%s", p.HTTPGet.Port.String(), kube.Redact(p.HTTPGet.Path))
-	case p.TCPSocket != nil:
-		what = "TCP :" + p.TCPSocket.Port.String()
-	case p.GRPC != nil:
-		what = fmt.Sprintf("gRPC :%d", p.GRPC.Port)
-	case p.Exec != nil:
-		what = fmt.Sprintf("exec %v", kube.RedactArgs(p.Exec.Command))
-	}
-	return fmt.Sprintf("%s, delay %ds, every %ds, timeout %ds, %d failures allowed", what, p.InitialDelaySeconds, p.PeriodSeconds, p.TimeoutSeconds, p.FailureThreshold)
-}
-
-func quantities(l corev1.ResourceList) map[string]string {
-	out := map[string]string{}
-	for k, v := range l {
-		out[string(k)] = v.String()
-	}
-	return out
-}
-
-type permissionsInput struct {
-	Namespace     string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
-	AllNamespaces bool   `json:"all_namespaces,omitempty" jsonschema:"check cluster-wide access instead of one namespace"`
-}
-
-type toolAccess struct {
-	Tool            string            `json:"tool"`
-	Status          string            `json:"status" jsonschema:"available, limited (works with less detail), denied by RBAC, or disabled by the server's settings"`
-	MissingRequired []kube.Permission `json:"missing_required,omitempty"`
-	MissingOptional []kube.Permission `json:"missing_optional,omitempty"`
-}
-
-type permissionsOutput struct {
-	Identity              string       `json:"identity" jsonschema:"Kubernetes user this server acts as"`
-	Scope                 string       `json:"scope"`
-	RemediationEnabled    bool         `json:"remediation_enabled"`
-	RemediationNamespaces []string     `json:"remediation_namespaces,omitempty"`
-	Tools                 []toolAccess `json:"tools"`
-}
-
-func (t *tools) checkPermissions(ctx context.Context, in permissionsInput) (permissionsOutput, error) {
-	out := permissionsOutput{Identity: "unknown", RemediationEnabled: t.cfg.EnableRemediation, RemediationNamespaces: t.cfg.RemediationNamespaces}
-	ns, err := t.scope(in.Namespace, in.AllNamespaces)
-	if err != nil {
-		return out, err
-	}
-	out.Scope = cmp.Or(ns, "all namespaces")
-	if r, err := t.client.API.AuthenticationV1().SelfSubjectReviews().Create(ctx, &authnv1.SelfSubjectReview{}, metav1.CreateOptions{}); err == nil {
-		out.Identity = r.Status.UserInfo.Username
-	}
-	type perms = []kube.Permission
-	needs := []struct {
-		tool               string
-		required, optional perms
-		changes            bool
-	}{
-		{tool: "list_pods", required: perms{kube.PodsList(ns)}},
-		{tool: "inspect_node", required: perms{kube.NodesGet()}, optional: perms{kube.PodsList(""), kube.EventsList(metav1.NamespaceDefault)}},
-		{tool: "get_pod_logs", required: perms{kube.PodsGet(ns), kube.PodLogs(ns)}},
-		{tool: "describe_deployment", required: perms{kube.DeploymentsGet(ns)}, optional: perms{kube.ReplicaSetsList(ns), kube.PodsList(ns), kube.EventsList(ns)}},
-		{tool: "inspect_events", required: perms{kube.EventsList(ns)}},
-		{tool: "diagnose_pod_failure", required: perms{kube.PodsGet(ns)}, optional: perms{kube.EventsList(ns), kube.PodLogs(ns), kube.NodesGet(), kube.PVCsGet(ns), kube.ReplicaSetsGet(ns)}},
-		{tool: "restart_deployment", required: perms{kube.DeploymentsGet(ns), kube.DeploymentsPatch(ns)}, changes: true},
-		{tool: "scale_deployment", required: perms{kube.DeploymentsGet(ns), kube.DeploymentsScale(ns)}, changes: true},
-		{tool: "delete_pod", required: perms{kube.PodsGet(ns), kube.PodsDelete(ns)}, changes: true},
-	}
-	var all perms
-	for _, n := range needs {
-		for _, p := range slices.Concat(n.required, n.optional) {
-			if !slices.Contains(all, p) {
-				all = append(all, p)
-			}
-		}
-	}
-	missing, err := t.client.Missing(ctx, all...)
-	if err != nil {
-		return out, err
-	}
-	lacking := func(want perms) (l perms) {
-		for _, p := range want {
-			if slices.Contains(missing, p) {
-				l = append(l, p)
-			}
-		}
-		return l
-	}
-	for _, n := range needs {
-		a := toolAccess{Tool: n.tool, Status: "available", MissingRequired: lacking(n.required), MissingOptional: lacking(n.optional)}
-		switch {
-		case n.changes && (!t.cfg.EnableRemediation || !slices.Contains(t.cfg.RemediationNamespaces, ns)):
-			a = toolAccess{Tool: n.tool, Status: "disabled"}
-		case len(a.MissingRequired) > 0:
-			a.Status = "denied"
-		case len(a.MissingOptional) > 0:
-			a.Status = "limited"
-		}
-		out.Tools = append(out.Tools, a)
-	}
-	return out, nil
+	return ready, problems
 }

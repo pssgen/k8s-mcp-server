@@ -1,6 +1,8 @@
-# Everything the read tools need, and nothing that can change the cluster.
-# Secrets are deliberately absent. The built-in "view" role is not used
-# because it lacks nodes.
+# Read access for every tool, and nothing that can change the cluster.
+#
+# The built-in "view" role covers namespaced objects, and custom resources
+# whose operators extend it. It leaves out Secrets on purpose. The role below
+# adds the cluster-wide types that "view" lacks.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -18,16 +20,31 @@ metadata:
   name: k8s-mcp-server-readonly
 rules:
   - apiGroups: [""]
-    resources: [pods, events]
+    resources: [nodes, persistentvolumes]
     verbs: [get, list]
-  - apiGroups: [""]
-    resources: [pods/log, nodes, persistentvolumeclaims]
-    verbs: [get]
-  - apiGroups: [apps]
-    resources: [deployments]
-    verbs: [get]
-  - apiGroups: [apps]
-    resources: [replicasets]
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes, pods]
+    verbs: [get, list]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, volumeattachments, csidrivers, csinodes]
+    verbs: [get, list]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    verbs: [get, list]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: ["*"]
+    verbs: [get, list]
+  - apiGroups: [scheduling.k8s.io]
+    resources: [priorityclasses]
+    verbs: [get, list]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: [get, list]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list]
+  - apiGroups: [apiregistration.k8s.io]
+    resources: [apiservices]
     verbs: [get, list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -38,6 +55,19 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: k8s-mcp-server-readonly
+subjects:
+  - kind: ServiceAccount
+    name: k8s-mcp-server
+    namespace: k8s-mcp
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8s-mcp-server-view
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: view
 subjects:
   - kind: ServiceAccount
     name: k8s-mcp-server

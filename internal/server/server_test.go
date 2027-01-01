@@ -13,10 +13,15 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	appsv1 "k8s.io/api/apps/v1"
 	authv1 "k8s.io/api/authorization/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -31,7 +36,7 @@ func objects() []runtime.Object {
 	labels := map[string]string{"app": "web"}
 	now := metav1.Now()
 	crashing := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "app", UID: "p1", Labels: labels, OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-rs", UID: "rs1", Controller: &controller}}},
+		ObjectMeta: metav1.ObjectMeta{Name: "web-rs-1", Namespace: "app", UID: "p1", Labels: map[string]string{"app": "web", "pod-template-hash": "rs"}, OwnerReferences: []metav1.OwnerReference{{Kind: "ReplicaSet", Name: "web-rs", UID: "rs1", Controller: &controller}}},
 		Spec:       corev1.PodSpec{NodeName: "n1", Containers: []corev1.Container{{Name: "app", Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("500m"), "nvidia.com/gpu": resource.MustParse("1")}}}}},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: "app", RestartCount: 7,
 			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
@@ -42,7 +47,13 @@ func objects() []runtime.Object {
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
 	}
-	return []runtime.Object{crashing, healthy,
+	failed := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "report-1", Namespace: "app", UID: "j1", OwnerReferences: []metav1.OwnerReference{{Kind: "CronJob", Name: "report", UID: "c1", Controller: &controller}}},
+		Status: batchv1.JobStatus{Failed: 3, Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Reason: "BackoffLimitExceeded"}}}}
+	return []runtime.Object{crashing, healthy, failed,
+		&batchv1.CronJob{ObjectMeta: metav1.ObjectMeta{Name: "report", Namespace: "app", UID: "c1"}, Spec: batchv1.CronJobSpec{Schedule: "0 3 * * *"}},
+		&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "app", UID: "s1"}, Spec: appsv1.StatefulSetSpec{Replicas: &one, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "db"}}},
+			Status: appsv1.StatefulSetStatus{Replicas: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1}},
+		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "data", Namespace: "app"}, Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimPending}},
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1"}, Status: corev1.NodeStatus{
 			Capacity:    corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("4")},
 			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), "nvidia.com/gpu": resource.MustParse("4")},
@@ -53,7 +64,7 @@ func objects() []runtime.Object {
 		&appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: "web-rs", Namespace: "app", UID: "rs1", Labels: labels, Annotations: map[string]string{"deployment.kubernetes.io/revision": "3"},
 			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: "web", UID: "d1", Controller: &controller}}}},
 		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "e1", Namespace: "app"}, Type: "Warning", Reason: "BackOff", Message: "token=hunter2", LastTimestamp: now,
-			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "web-1", UID: "p1", Namespace: "app"}},
+			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "web-rs-1", UID: "p1", Namespace: "app"}},
 		&corev1.Event{ObjectMeta: metav1.ObjectMeta{Name: "e2", Namespace: "app"}, Type: "Normal", Reason: "Pulled", LastTimestamp: now,
 			InvolvedObject: corev1.ObjectReference{Kind: "Pod", Name: "ok", UID: "p2", Namespace: "app"}},
 	}
@@ -63,6 +74,11 @@ func objects() []runtime.Object {
 // "verb resource" pairs that RBAC refuses.
 func connect(t *testing.T, cfg config.Config, denied ...string) (*mcp.ClientSession, *fake.Clientset) {
 	t.Helper()
+	return connectTo(t, cfg, nil, denied...)
+}
+
+func connectTo(t *testing.T, cfg config.Config, others []*kube.Client, denied ...string) (*mcp.ClientSession, *fake.Clientset) {
+	t.Helper()
 	api := fake.NewClientset(objects()...)
 	api.PrependReactor("create", "selfsubjectaccessreviews", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		r := a.(k8stesting.CreateAction).GetObject().(*authv1.SelfSubjectAccessReview).DeepCopy()
@@ -71,7 +87,27 @@ func connect(t *testing.T, cfg config.Config, denied ...string) (*mcp.ClientSess
 		return true, r, nil
 	})
 	cfg.RequestTimeout = 10 * time.Second
-	s := New(&kube.Client{API: api, DefaultNamespace: "app"}, cfg, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	usage := func(kind, ns, name string, body map[string]any) *unstructured.Unstructured {
+		body["apiVersion"], body["kind"], body["metadata"] = "metrics.k8s.io/v1beta1", kind, map[string]any{"name": name, "namespace": ns}
+		return &unstructured.Unstructured{Object: body}
+	}
+	metrics := schema.GroupVersionResource{Group: "metrics.k8s.io", Version: "v1beta1"}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		metrics.GroupVersion().WithResource("pods"): "PodMetricsList", metrics.GroupVersion().WithResource("nodes"): "NodeMetricsList"})
+	for what, u := range map[string]*unstructured.Unstructured{
+		"pods": usage("PodMetrics", "app", "web-rs-1", map[string]any{"containers": []any{
+			map[string]any{"name": "a", "usage": map[string]any{"cpu": "100m", "memory": "32Mi"}}, map[string]any{"name": "b", "usage": map[string]any{"cpu": "50m", "memory": "32Mi"}}}}),
+		"nodes": usage("NodeMetrics", "", "n1", map[string]any{"usage": map[string]any{"cpu": "500m", "memory": "1Gi"}}),
+	} {
+		gvr := metrics
+		gvr.Resource = what
+		if err := dyn.Tracker().Create(gvr, u, u.GetNamespace()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.Add(corev1.SchemeGroupVersion.WithKind("Secret"), meta.RESTScopeNamespace)
+	s := New(kube.NewClusters(append([]*kube.Client{{Name: "dev", API: api, Dynamic: dyn, Mapper: mapper, DefaultNamespace: "app"}}, others...)...), cfg, "test", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ct, st := mcp.NewInMemoryTransports()
 	if _, err := s.Connect(t.Context(), st, nil); err != nil {
 		t.Fatal(err)
@@ -111,7 +147,7 @@ func toolNames(t *testing.T, c *mcp.ClientSession) []string {
 	var names []string
 	for _, x := range r.Tools {
 		names = append(names, x.Name)
-		if changes := slices.Contains([]string{"restart_deployment", "scale_deployment", "delete_pod"}, x.Name); x.Annotations.ReadOnlyHint == changes {
+		if changes := slices.Contains([]string{"restart_workload", "scale_workload", "delete_pod"}, x.Name); x.Annotations.ReadOnlyHint == changes {
 			t.Errorf("%s has the wrong readOnlyHint", x.Name)
 		}
 	}
@@ -120,11 +156,11 @@ func toolNames(t *testing.T, c *mcp.ClientSession) []string {
 
 func TestRemediationToolsAreOptIn(t *testing.T) {
 	c, _ := connect(t, config.Config{})
-	if n := toolNames(t, c); len(n) != 7 || slices.Contains(n, "delete_pod") {
+	if n := toolNames(t, c); len(n) != 11 || slices.Contains(n, "delete_pod") {
 		t.Errorf("default tools = %v", n)
 	}
 	c, _ = connect(t, config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}})
-	if n := toolNames(t, c); len(n) != 10 {
+	if n := toolNames(t, c); len(n) != 14 {
 		t.Errorf("tools with remediation = %v", n)
 	}
 }
@@ -140,10 +176,16 @@ func TestReadTools(t *testing.T) {
 		{"list_pods", map[string]any{"all_namespaces": true, "limit": 1}, []string{`"matched":2`, `"truncated":true`}},
 		{"inspect_events", map[string]any{"warnings_only": true}, []string{`"matched":1`, `"reason":"BackOff"`}},
 		{"inspect_events", map[string]any{"kind": "pod", "name": "ok"}, []string{`"matched":1`, `"reason":"Pulled"`}},
-		{"inspect_node", map[string]any{"name": "n1"}, []string{`"healthy":false`, "DiskPressure=True", `"requested":"500m"`, `"requested_percent":25`, `"pod_count":1`, `"requested":"1","requested_percent":25,"resource":"nvidia.com/gpu"`}},
-		{"describe_deployment", map[string]any{"name": "web"}, []string{`"rolled_out":false`, `"revision":"3"`, `"name":"web-1"`, "MODE=prod", "DB_PASSWORD=[REDACTED]"}},
-		{"get_pod_logs", map[string]any{"pod": "web-1"}, []string{`"container":"app"`, "fake logs"}},
-		{"diagnose_pod_failure", map[string]any{"pod": "web-1"}, []string{`"workload":"Deployment/web"`, `"cause":"CrashLoopBackOff"`, "[REDACTED]", "fake logs"}},
+		{"inspect_node", map[string]any{"name": "n1"}, []string{`"healthy":false`, "DiskPressure=True", `"used":"500m"`, `"requested":"500m"`, `"requested_percent":25`, `"pod_count":1`, `"requested":"1","requested_percent":25,"resource":"nvidia.com/gpu"`}},
+		{"cluster_overview", nil, []string{`"cluster":"dev"`, "1 critical and 3 warning", `"example_pod":"web-rs-1"`, "0 of 1 pods available; unhealthy pods: 1 CrashLoopBackOff", "BackoffLimitExceeded", "DiskPressure=True", "claim is Pending", `"pods":{"healthy":1,"total":2}`}},
+		{"cluster_overview", map[string]any{"namespace": "other"}, []string{"No problems found."}},
+		{"resource_usage", nil, []string{`"cpu":"150m"`, `"memory":"64Mi"`}},
+		{"describe_workload", map[string]any{"kind": "sts", "name": "db"}, []string{`"kind":"StatefulSet"`, `"rolled_out":true`}},
+		{"describe_workload", map[string]any{"kind": "CronJob", "name": "report"}, []string{`"schedule":"0 3 * * *"`, `"name":"report-1"`, `"state":"Failed"`}},
+		{"describe_workload", map[string]any{"kind": "job", "name": "report-1"}, []string{`"failed_pods":3`}},
+		{"describe_workload", map[string]any{"name": "web"}, []string{`"rolled_out":false`, `"revision":3`, `"name":"web-rs-1"`, "MODE=prod", "DB_PASSWORD=[REDACTED]"}},
+		{"get_pod_logs", map[string]any{"pod": "web-rs-1"}, []string{`"container":"app"`, "fake logs"}},
+		{"diagnose_pod_failure", map[string]any{"pod": "web-rs-1"}, []string{`"workload":"Deployment/web"`, `"cause":"CrashLoopBackOff"`, "[REDACTED]", "fake logs"}},
 		{"diagnose_pod_failure", map[string]any{"pod": "ok"}, []string{`"findings":[]`}},
 		{"check_permissions", nil, []string{`"remediation_enabled":false`, `"tool":"delete_pod"`, `"status":"disabled"`}},
 	}
@@ -181,6 +223,10 @@ func TestErrorsAreStructured(t *testing.T) {
 		{"get_pod_logs", map[string]any{"pod": "ok", "tail_lines": 100000}, kube.CodeInvalidInput},
 		{"list_pods", map[string]any{"namespace": "a", "all_namespaces": true}, kube.CodeInvalidInput},
 		{"list_pods", map[string]any{"label_selector": "=="}, kube.CodeInvalidInput},
+		{"get_resource", map[string]any{"kind": "Secret", "name": "x"}, kube.CodeRefused},
+		{"list_resources", map[string]any{"kind": "secrets"}, kube.CodeRefused},
+		{"list_resources", map[string]any{"kind": "widgets"}, kube.CodeInvalidInput},
+		{"describe_workload", map[string]any{"kind": "Service", "name": "x"}, kube.CodeInvalidInput},
 	}
 	for _, tt := range tests {
 		out, isErr := call(t, c, tt.tool, tt.args)
@@ -195,8 +241,72 @@ func TestErrorsAreStructured(t *testing.T) {
 		}
 	}
 	// Optional data that is denied becomes a stated gap, not a failure.
-	out, isErr := call(t, c, "diagnose_pod_failure", map[string]any{"pod": "web-1"})
+	out, isErr := call(t, c, "diagnose_pod_failure", map[string]any{"pod": "web-rs-1"})
 	if g, _ := out["gaps"].([]any); isErr || len(g) != 2 {
 		t.Errorf("want gaps for events and node, got %v", out["gaps"])
+	}
+}
+
+func TestClusterArgument(t *testing.T) {
+	schemaHasCluster := func(c *mcp.ClientSession) (any, bool) {
+		r, err := c.ListTools(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, x := range r.Tools {
+			if x.Name == "list_pods" {
+				props := x.InputSchema.(map[string]any)["properties"].(map[string]any)
+				return props["namespace"], props["cluster"] != nil
+			}
+		}
+		t.Fatal("no list_pods")
+		return nil, false
+	}
+	one, _ := connect(t, config.Config{})
+	if ns, has := schemaHasCluster(one); has || ns == nil {
+		t.Error("with one cluster the argument must be hidden, and only that one")
+	}
+	empty := fake.NewClientset()
+	empty.PrependReactor("create", "selfsubjectaccessreviews", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, &authv1.SelfSubjectAccessReview{Status: authv1.SubjectAccessReviewStatus{Allowed: true}}, nil
+	})
+	two, _ := connectTo(t, config.Config{EnableRemediation: true, RemediationNamespaces: []string{"app"}}, []*kube.Client{{Name: "prod", API: empty, DefaultNamespace: "app"}})
+	if _, has := schemaHasCluster(two); !has {
+		t.Error("with two clusters the argument must be offered")
+	}
+	for cluster, want := range map[string]float64{"": 2, "dev": 2, "prod": 0} {
+		args := map[string]any{}
+		if cluster != "" {
+			args["cluster"] = cluster
+		}
+		if out, isErr := call(t, two, "list_pods", args); isErr || out["matched"] != want {
+			t.Errorf("cluster %q: want %v pods, got %v", cluster, want, out)
+		}
+	}
+	if out, isErr := call(t, two, "list_clusters", nil); isErr || len(out["clusters"].([]any)) != 2 {
+		t.Errorf("list_clusters = %v", out)
+	}
+	if out, isErr := call(t, two, "list_pods", map[string]any{"cluster": "nope"}); !isErr {
+		t.Errorf("unknown cluster was accepted: %v", out)
+	}
+	out, isErr := call(t, two, "restart_workload", map[string]any{"cluster": "prod", "namespace": "app", "name": "web"})
+	if e, _ := out["error"].(map[string]any); !isErr || e["code"] != kube.CodeRefused {
+		t.Errorf("remediation reached a cluster that is not on the allowlist: %v", out)
+	}
+}
+
+func TestPanicIsContained(t *testing.T) {
+	c, api := connect(t, config.Config{})
+	api.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) { panic("boom") })
+	out, isErr := call(t, c, "list_pods", nil)
+	if e, _ := out["error"].(map[string]any); !isErr || e["code"] != kube.CodeInternal {
+		t.Errorf("want an internal error, got %v", out)
+	}
+	if _, isErr := call(t, c, "check_permissions", nil); isErr {
+		t.Error("the server did not survive")
+	}
+	// The overview reads in parallel, outside the handler's own goroutine.
+	if out, isErr := call(t, c, "cluster_overview", nil); isErr || out["gaps"] == nil {
+		t.Errorf("a failing part must become a gap: %v", out)
 	}
 }

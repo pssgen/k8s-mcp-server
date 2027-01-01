@@ -1,0 +1,24 @@
+# A custom resource, and access to it for everyone who has the "view" role.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.e2e.example.com}
+spec:
+  group: e2e.example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget, shortNames: [wd]}
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      additionalPrinterColumns: [{name: Color, type: string, jsonPath: .spec.color}]
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties: {spec: {type: object, properties: {color: {type: string}, apiToken: {type: string}}}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: widgets-view
+  labels: {rbac.authorization.k8s.io/aggregate-to-view: "true"}
+rules: [{apiGroups: [e2e.example.com], resources: [widgets], verbs: [get, list]}]

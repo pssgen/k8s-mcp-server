@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,8 @@ import (
 )
 
 const ns = "mcp-e2e"
+
+const metricsServer = "https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.2/components.yaml"
 
 var (
 	admin  string // admin kubeconfig, used only to prepare the cluster
@@ -64,7 +67,12 @@ func setup(m *testing.M) int {
 		return fail("build: "+string(out), err)
 	}
 	for _, args := range [][]string{
-		{"apply", "-f", "../../deploy/rbac-readonly.yaml", "-f", "testdata/broken.yaml"},
+		{"apply", "-f", "../../deploy/rbac-readonly.yaml", "-f", "testdata/broken.yaml", "-f", "testdata/crd.yaml", "-f", metricsServer},
+		{"wait", "--for=condition=Established", "crd/widgets.e2e.example.com", "--timeout=30s"},
+		{"apply", "-f", "testdata/widget.yaml"},
+		// kind's kubelets use self-signed certificates.
+		{"patch", "deploy/metrics-server", "-n", "kube-system", "--type=json", "-p",
+			`[{"op":"replace","path":"/spec/template/spec/containers/0/args","value":["--cert-dir=/tmp","--secure-port=10250","--kubelet-insecure-tls","--kubelet-preferred-address-types=InternalIP","--metric-resolution=15s"]}]`},
 		// TestReadOnlyIdentity needs the remediation role to be absent.
 		{"delete", "rolebinding,role", "k8s-mcp-server-remediation", "-n", ns, "--ignore-not-found"},
 	} {
@@ -82,6 +90,8 @@ func setup(m *testing.M) int {
 	sa.AuthInfos["sa"] = &clientcmdapi.AuthInfo{Token: strings.TrimSpace(token)}
 	sa.Contexts["sa"] = &clientcmdapi.Context{Cluster: "kind", AuthInfo: "sa", Namespace: ns}
 	sa.CurrentContext = "sa"
+	// A second context, to the same cluster, for the multi-cluster tests.
+	sa.Contexts["other/sa"] = &clientcmdapi.Context{Cluster: "kind", AuthInfo: "sa", Namespace: "kube-system"}
 	scoped = filepath.Join(dir, "sa.kubeconfig")
 	if err := clientcmd.WriteToFile(*sa, scoped); err != nil {
 		return fail("write kubeconfig", err)
@@ -199,7 +209,7 @@ func TestReadOnlyIdentity(t *testing.T) {
 	}
 	// Remediation switched on, but RBAC still says no.
 	c, _ = start(t, "--enable-remediation", "--remediation-namespaces="+ns)
-	if _, text, isErr := call(t, c, "restart_deployment", map[string]any{"namespace": ns, "name": "healthy"}); !isErr || !strings.Contains(text, `"verb":"patch"`) {
+	if _, text, isErr := call(t, c, "restart_workload", map[string]any{"namespace": ns, "name": "healthy"}); !isErr || !strings.Contains(text, `"verb":"patch"`) {
 		t.Errorf("restart without RBAC: %s", text)
 	}
 }
@@ -208,8 +218,6 @@ func TestReadTools(t *testing.T) {
 	t.Parallel()
 	c, _ := start(t)
 	pod := podNamed(t, c, "healthy")
-	out, _, _ := call(t, c, "list_pods", map[string]any{"label_selector": "app=healthy"})
-	node := out["pods"].([]any)[0].(map[string]any)["node"]
 	for _, tt := range []struct {
 		tool string
 		args map[string]any
@@ -217,15 +225,29 @@ func TestReadTools(t *testing.T) {
 	}{
 		{"list_pods", map[string]any{"all_namespaces": true}, `"namespace":"kube-system"`},
 		{"list_pods", map[string]any{"problems_only": true}, `"healthy":false`},
-		{"inspect_node", map[string]any{"name": node}, `"healthy":true`},
 		{"get_pod_logs", map[string]any{"pod": pod}, "password=[REDACTED]"},
-		{"describe_deployment", map[string]any{"name": "healthy"}, "API_TOKEN=[REDACTED]"},
+		{"describe_workload", map[string]any{"name": "healthy"}, "API_TOKEN=[REDACTED]"},
+		{"describe_workload", map[string]any{"kind": "StatefulSet", "name": "db"}, `"revisions":[{`},
+		{"describe_workload", map[string]any{"kind": "DaemonSet", "name": "agent"}, `"revisions":[{`},
+		{"describe_workload", map[string]any{"kind": "CronJob", "name": "nightly"}, `"schedule":"0 3 * * *"`},
+		{"list_resources", map[string]any{"kind": "nodes"}, `"columns":["Name","Status"`},
+		{"list_resources", map[string]any{"kind": "deploy", "all_namespaces": true}, `["kube-system","coredns"`},
+		{"list_resources", map[string]any{"kind": "widgets.e2e.example.com"}, `["one","teal"]`},
+		{"get_resource", map[string]any{"kind": "wd", "name": "one"}, `"apiToken":"[REDACTED]"`},
+		{"get_resource", map[string]any{"kind": "ConfigMap", "name": "settings"}, `"mode":"fast"`},
+		{"list_clusters", nil, `"name":"other/sa"`},
+		{"list_pods", map[string]any{"cluster": "other/sa"}, `"scope":"kube-system"`},
 		{"inspect_events", map[string]any{"warnings_only": true}, `"type":"Warning"`},
 		{"check_permissions", nil, "system:serviceaccount:k8s-mcp:k8s-mcp-server"},
 	} {
 		out, text, isErr := call(t, c, tt.tool, tt.args)
 		if isErr || !strings.Contains(text, tt.want) || out["gaps"] != nil {
 			t.Errorf("%s %v: want %s without gaps, got %s", tt.tool, tt.args, tt.want, text)
+		}
+	}
+	for tool, args := range map[string]map[string]any{"list_resources": {"kind": "secrets"}, "get_resource": {"kind": "secrets", "name": "creds"}} {
+		if _, text, isErr := call(t, c, tool, args); !isErr || !strings.Contains(text, "refused_by_policy") {
+			t.Errorf("%s served a Secret: %s", tool, text)
 		}
 	}
 	if _, text, isErr := call(t, c, "get_pod_logs", map[string]any{"pod": "gone"}); !isErr || !strings.Contains(text, `"code":"not_found"`) {
@@ -264,6 +286,59 @@ func TestDiagnoseBrokenPods(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestOverview(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	eventually(t, time.Minute, func() string {
+		out, text, isErr := call(t, c, "cluster_overview", nil)
+		if isErr || out["gaps"] != nil {
+			return "overview has an error or gaps: " + text
+		}
+		got := map[string]string{}
+		for _, p := range out["problems"].([]any) {
+			p := p.(map[string]any)
+			if p["namespace"] == ns {
+				got[p["kind"].(string)+"/"+p["name"].(string)] = p["severity"].(string)
+			}
+		}
+		for name, severity := range map[string]string{
+			"Deployment/crash": "critical", "Pod/oom": "warning", "Pod/bad-image": "warning", "Pod/too-big": "warning",
+			"Job/failed-job": "warning", "PersistentVolumeClaim/stuck": "warning",
+		} {
+			if got[name] != severity {
+				return fmt.Sprintf("%s is %q, want %s: %s", name, got[name], severity, text)
+			}
+		}
+		for _, healthy := range []string{"Deployment/healthy", "StatefulSet/db", "DaemonSet/agent", "CronJob/nightly"} {
+			if got[healthy] == "critical" || got[healthy] == "warning" {
+				return healthy + " is reported as a problem: " + text
+			}
+		}
+		return ""
+	})
+}
+
+func TestUsage(t *testing.T) {
+	t.Parallel()
+	c, _ := start(t)
+	// metrics-server needs to start and to take two samples.
+	eventually(t, 2*time.Minute, func() string {
+		pods, text, isErr := call(t, c, "resource_usage", map[string]any{"sort_by": "memory"})
+		if isErr || pods["gaps"] != nil || !strings.Contains(text, `"name":"db-0"`) || !strings.Contains(text, `"memory_percent"`) {
+			return "pod usage: " + text
+		}
+		nodes, text, isErr := call(t, c, "resource_usage", map[string]any{"of": "nodes"})
+		if isErr || nodes["matched"] != 1.0 || !strings.Contains(text, `"cpu_percent"`) {
+			return "node usage: " + text
+		}
+		name := nodes["usage"].([]any)[0].(map[string]any)["name"]
+		if _, text, isErr := call(t, c, "inspect_node", map[string]any{"name": name}); isErr || !strings.Contains(text, `"used":"`) {
+			return "node use in inspect_node: " + text
+		}
+		return ""
+	})
 }
 
 func TestRecoveredPodIsNotBlamedOnItsProbe(t *testing.T) {
@@ -329,34 +404,39 @@ func TestRemediation(t *testing.T) {
 		}
 	}
 	replicas := []string{"get", "deploy", "healthy", "-n", ns, "-o", "jsonpath={.spec.replicas}"}
-	apply("scale_deployment", "healthy", map[string]any{"replicas": 2}, replicas...)
-	apply("restart_deployment", "healthy", nil, "get", "deploy", "healthy", "-n", ns, "-o", "jsonpath={.spec.template.metadata.annotations}")
+	apply("scale_workload", "healthy", map[string]any{"replicas": 2}, replicas...)
+	apply("restart_workload", "healthy", nil, "get", "deploy", "healthy", "-n", ns, "-o", "jsonpath={.spec.template.metadata.annotations}")
 	if out, err := kubectl("rollout", "status", "deploy/healthy", "-n", ns, "--timeout=60s"); err != nil {
 		t.Fatal(out)
 	}
 	pod := podNamed(t, c, "healthy")
 	apply("delete_pod", pod, nil, "get", "pod", pod, "-n", ns, "--ignore-not-found", "-o", "jsonpath={.metadata.name}{.metadata.deletionTimestamp}")
 
+	stamp := "jsonpath={.spec.template.metadata.annotations}"
+	apply("restart_workload", "db", map[string]any{"kind": "StatefulSet"}, "get", "sts", "db", "-n", ns, "-o", stamp)
+	apply("restart_workload", "agent", map[string]any{"kind": "DaemonSet"}, "get", "ds", "agent", "-n", ns, "-o", stamp)
+	apply("scale_workload", "db", map[string]any{"kind": "StatefulSet", "replicas": 2}, "get", "sts", "db", "-n", ns, "-o", "jsonpath={.spec.replicas}")
+
 	// A change made by someone else after the preview blocks the apply.
-	out, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 4}))
+	out, text, isErr := call(t, c, "scale_workload", target("healthy", map[string]any{"replicas": 4}))
 	if isErr {
 		t.Fatal(text)
 	}
 	if out, err := kubectl("scale", "deploy/healthy", "-n", ns, "--replicas=1"); err != nil {
 		t.Fatal(out)
 	}
-	if _, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 4, "confirmation_token": out["confirmation_token"]})); !isErr || !strings.Contains(text, `"code":"conflict"`) {
+	if _, text, isErr := call(t, c, "scale_workload", target("healthy", map[string]any{"replicas": 4, "confirmation_token": out["confirmation_token"]})); !isErr || !strings.Contains(text, `"code":"conflict"`) {
 		t.Errorf("stale preview was applied: %s", text)
 	}
 	if n, _ := kubectl(replicas...); n != "1" {
 		t.Errorf("replicas = %s, want 1", n)
 	}
 
-	if _, text, isErr := call(t, c, "scale_deployment", target("healthy", map[string]any{"replicas": 100000})); !isErr || !strings.Contains(text, "refused_by_policy") {
+	if _, text, isErr := call(t, c, "scale_workload", target("healthy", map[string]any{"replicas": 100000})); !isErr || !strings.Contains(text, "refused_by_policy") {
 		t.Errorf("huge scale was not refused: %s", text)
 	}
-	for _, args := range []map[string]any{{"namespace": "kube-system", "name": "coredns"}, {"namespace": "default", "name": "x"}} {
-		if _, text, isErr := call(t, c, "restart_deployment", args); !isErr || !strings.Contains(text, "refused_by_policy") {
+	for _, args := range []map[string]any{{"namespace": "kube-system", "name": "coredns"}, {"namespace": "default", "name": "x"}, {"cluster": "other/sa", "namespace": ns, "name": "healthy"}} {
+		if _, text, isErr := call(t, c, "restart_workload", args); !isErr || !strings.Contains(text, "refused_by_policy") {
 			t.Errorf("%v was not refused: %s", args, text)
 		}
 	}
@@ -364,7 +444,7 @@ func TestRemediation(t *testing.T) {
 		t.Errorf("bare pod was not refused: %s", text)
 	}
 	log := stderr.String()
-	for _, want := range []string{"scale_deployment", "restart_deployment", "delete_pod", `"phase":"apply"`, `"outcome":"failed"`} {
+	for _, want := range []string{"scale_workload", "restart_workload", "delete_pod", `"phase":"apply"`, `"outcome":"failed"`} {
 		if !slices.ContainsFunc(strings.Split(log, "\n"), func(l string) bool { return strings.Contains(l, `"msg":"remediation"`) && strings.Contains(l, want) }) {
 			t.Errorf("audit log lacks %s", want)
 		}

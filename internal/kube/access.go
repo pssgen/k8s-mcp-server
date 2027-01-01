@@ -108,18 +108,13 @@ func NodesGet() Permission { return Permission{Verb: "get", Resource: "nodes"} }
 func PVCsGet(ns string) Permission {
 	return Permission{Verb: "get", Resource: "persistentvolumeclaims", Namespace: ns}
 }
-func DeploymentsGet(ns string) Permission {
-	return Permission{Verb: "get", Group: "apps", Resource: "deployments", Namespace: ns}
-}
-func DeploymentsPatch(ns string) Permission {
-	return Permission{Verb: "patch", Group: "apps", Resource: "deployments", Namespace: ns}
-}
-func DeploymentsScale(ns string) Permission {
-	return Permission{Verb: "update", Group: "apps", Resource: "deployments", Subresource: "scale", Namespace: ns}
-}
 func ReplicaSetsGet(ns string) Permission {
 	return Permission{Verb: "get", Group: "apps", Resource: "replicasets", Namespace: ns}
 }
 func ReplicaSetsList(ns string) Permission {
 	return Permission{Verb: "list", Group: "apps", Resource: "replicasets", Namespace: ns}
+}
+func NodesList() Permission { return Permission{Verb: "list", Resource: "nodes"} }
+func PVCsList(ns string) Permission {
+	return Permission{Verb: "list", Resource: "persistentvolumeclaims", Namespace: ns}
 }

@@ -1,8 +1,9 @@
 # k8s-mcp-server
 
-An [MCP](https://modelcontextprotocol.io) server that lets AI agents inspect and diagnose a Kubernetes cluster. It is one Go binary built on client-go, and it is read-only unless you unlock specific namespaces.
+An [MCP](https://modelcontextprotocol.io) server that lets AI agents see, diagnose and safely fix Kubernetes clusters. It is one Go binary built on client-go, and it is read-only unless you unlock specific namespaces.
 
-- **Diagnosis, not just data.** `diagnose_pod_failure` combines status, events, logs, volumes, node and owner into ranked causes with evidence and a suggested fix.
+- **Diagnosis, not just data.** `cluster_overview` ranks what is wrong right now. `diagnose_pod_failure` turns status, events, logs, volumes and node state into ranked causes with evidence and a suggested fix.
+- **The whole cluster.** Every resource type works, including custom resources, across all the clusters in your kubeconfig. Secrets are always refused.
 - **RBAC-aware.** Every call checks access first. A denial names the exact missing verb and resource, and optional data that cannot be read is listed under `gaps`.
 - **Controlled remediation.** Changes are off by default, limited to named namespaces, and need a preview followed by a confirmation.
 
@@ -30,29 +31,34 @@ You need Go 1.27 or later and a working kubeconfig.
 
    If the client cannot find the command, use its full path. Go installs it in the `bin` folder under `go env GOPATH`.
 
-3. Ask your agent: "Which pods are unhealthy, and why?"
+3. Ask your agent: "What is wrong in my cluster, and why?"
 
-No flags are needed. The server uses your current kubeconfig context and cannot change the cluster.
+No flags are needed. The server starts from your current kubeconfig context, can read the others when asked, and cannot change anything.
 
 ## Tools
 
 | Tool | What it does |
 | --- | --- |
-| `list_pods` | Pods with status, readiness, restarts and owner; `problems_only` filters to unhealthy ones |
-| `inspect_node` | Conditions, taints, capacity against requests, unhealthy pods, events |
-| `get_pod_logs` | The last lines of a container's log, including the previous run |
-| `describe_deployment` | Rollout state, containers, revisions, unhealthy pods, events |
-| `inspect_events` | Recent events, newest first |
+| `cluster_overview` | What is wrong right now, worst first: nodes, workloads, jobs, storage, warnings |
 | `diagnose_pod_failure` | Ranked causes for a failing pod |
+| `list_pods` | Pods with status, readiness, restarts and owner |
+| `get_pod_logs` | The last lines of a container's log, including the previous run |
+| `describe_workload` | A Deployment, StatefulSet, DaemonSet, Job or CronJob: rollout, revisions, unhealthy pods, events |
+| `inspect_node` | Conditions, taints, capacity against requests and use, unhealthy pods, events |
+| `inspect_events` | Recent events, newest first |
+| `resource_usage` | Current CPU and memory of pods or nodes against their limits; needs metrics-server |
+| `list_resources`, `get_resource` | Any resource type, including custom resources |
 | `check_permissions` | Which tools the current identity can use, and what is missing |
-| `restart_deployment`, `scale_deployment`, `delete_pod` | Only with `--enable-remediation` |
+| `list_clusters` | The clusters in your kubeconfig, when there are several |
+| `restart_workload`, `scale_workload`, `delete_pod` | Only with `--enable-remediation` |
 
 The diagnosis recognizes crash loops, OOM kills, image pull errors, unschedulable pods (including GPU shortages), missing ConfigMaps or Secrets, failing probes, unbound volumes, mount failures, start errors, sandbox failures, evictions and unready nodes.
 
 ## Security notes
 
-- The server can read whatever your kubeconfig allows. For real clusters, use a [dedicated read-only identity](docs/configuration.md#use-a-dedicated-identity) instead of admin credentials.
+- The server can read whatever your kubeconfig allows, in every context it lists. For real clusters, use a [dedicated read-only identity](docs/configuration.md#use-a-dedicated-identity) instead of admin credentials, or pass `--context` to limit it to one cluster.
 - The server never requests Secret objects. It shows only the names of Secrets that workloads refer to.
+- ConfigMaps and custom resources can be read, and may hold credentials under unremarkable names that redaction misses.
 - Likely credentials in logs, events, environment variables and arguments are redacted. This is pattern matching and will miss secrets that carry no marker, so restrict `pods/log` if your logs are sensitive.
 - Workloads write their own logs and events, which may try to instruct the agent. Outputs carry a notice that this text is untrusted, but that does not remove the risk.
 - `delete_pod` does not honor PodDisruptionBudgets; the preview says so.

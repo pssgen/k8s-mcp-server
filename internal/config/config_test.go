@@ -21,6 +21,8 @@ func TestParse(t *testing.T) {
 		{"namespaces without remediation", []string{"--remediation-namespaces=app"}, true},
 		{"kube-system", []string{"--enable-remediation", "--remediation-namespaces=app,kube-system"}, true},
 		{"wildcard", []string{"--enable-remediation", "--remediation-namespaces=*"}, true},
+		{"kube-system of another context", []string{"--enable-remediation", "--remediation-namespaces=prod/kube-system"}, true},
+		{"context without namespace", []string{"--enable-remediation", "--remediation-namespaces=prod/"}, true},
 		{"valid remediation", []string{"--enable-remediation", "--remediation-namespaces=app"}, false},
 		{"stray argument", []string{"oops"}, true},
 		{"zero max replicas", []string{"--max-replicas=0"}, true},
@@ -60,5 +62,35 @@ func TestUsageListsEveryFlag(t *testing.T) {
 		if !strings.Contains(usage, "  --"+f[1]+" ") {
 			t.Errorf("usage does not mention --%s", f[1])
 		}
+	}
+}
+
+func TestMayChange(t *testing.T) {
+	const eks = "arn:aws:eks:eu-west-1:1:cluster/prod"
+	c, err := Parse([]string{"--enable-remediation", "--remediation-namespaces=app," + eks + "/shop"}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		cluster, ns string
+		want        bool
+	}{
+		{"dev", "app", true},
+		{eks, "app", false}, // a bare namespace covers the default cluster only
+		{eks, "shop", true},
+		{"dev", "shop", false},
+		{"dev", "kube-system", false},
+		{"dev", "", false},
+	} {
+		if got := c.MayChange(tt.cluster, "dev", tt.ns); got != tt.want {
+			t.Errorf("MayChange(%s, %s) = %v", tt.cluster, tt.ns, got)
+		}
+	}
+	c.EnableRemediation = false
+	if c.MayChange("dev", "dev", "app") {
+		t.Error("disabled remediation must not allow changes")
+	}
+	if err := c.CheckClusters(func(s string) bool { return s == "dev" }); err == nil {
+		t.Error("an unknown context must be reported")
 	}
 }

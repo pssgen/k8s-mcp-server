@@ -95,6 +95,7 @@ func age(t metav1.Time) string {
 }
 
 type listPodsInput struct {
+	ClusterArg
 	Namespace     string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
 	AllNamespaces bool   `json:"all_namespaces,omitempty" jsonschema:"list across every namespace"`
 	LabelSelector string `json:"label_selector,omitempty" jsonschema:"label selector, e.g. app=web"`
@@ -145,6 +146,7 @@ func (t *tools) listPods(ctx context.Context, in listPodsInput) (listPodsOutput,
 }
 
 type logsInput struct {
+	ClusterArg
 	Namespace    string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
 	Pod          string `json:"pod" jsonschema:"pod name"`
 	Container    string `json:"container,omitempty" jsonschema:"container name; defaults to the pod's default or first container"`
@@ -214,6 +216,7 @@ func containerNames(p *corev1.Pod) []string {
 }
 
 type diagnoseInput struct {
+	ClusterArg
 	Namespace string `json:"namespace,omitempty" jsonschema:"namespace; defaults to the kubeconfig's namespace"`
 	Pod       string `json:"pod" jsonschema:"pod name"`
 }

@@ -7,10 +7,10 @@ metadata:
   name: k8s-mcp-server-remediation
 rules:
   - apiGroups: [apps]
-    resources: [deployments]
+    resources: [deployments, statefulsets, daemonsets]
     verbs: [patch]
   - apiGroups: [apps]
-    resources: [deployments/scale]
+    resources: [deployments/scale, statefulsets/scale]
     verbs: [update]
   - apiGroups: [""]
     resources: [pods]

@@ -30,15 +30,17 @@ const usage = `k8s-mcp-server lets MCP clients inspect and diagnose a Kubernetes
 
 Usage: k8s-mcp-server [flags]
 
-No flags are needed: it uses your current kubeconfig context, read-only.
+No flags are needed: it uses your kubeconfig, read-only, starting from the
+current context.
 
 Common:
-  --context NAME                  kubeconfig context to use
+  --context NAME                  use only this kubeconfig context
   --version                       print the version and exit
 
 Allow changes (off by default):
   --enable-remediation            expose the tools that can change the cluster
-  --remediation-namespaces A,B    namespaces they may touch (required)
+  --remediation-namespaces A,B    namespaces they may touch (required); write
+                                  CONTEXT/NAMESPACE for a cluster other than the default
   --max-replicas N                highest count to scale up to (default 50)
 
 Advanced:
@@ -90,12 +92,50 @@ func (c Config) validate() error {
 	if !c.EnableRemediation && len(c.RemediationNamespaces) > 0 {
 		return errors.New("--remediation-namespaces has no effect without --enable-remediation")
 	}
-	for _, ns := range c.RemediationNamespaces {
+	for _, entry := range c.RemediationNamespaces {
+		_, ns := splitEntry(entry)
 		if ns == ProtectedNamespace {
 			return fmt.Errorf("%s can never be a remediation namespace", ProtectedNamespace)
 		}
-		if strings.ContainsAny(ns, "*? /") {
-			return fmt.Errorf("remediation namespace %q: wildcards are not supported, list each namespace by name", ns)
+		if ns == "" || strings.ContainsAny(entry, "*? ") {
+			return fmt.Errorf("remediation namespace %q: write a namespace or context/namespace; wildcards are not supported", entry)
+		}
+	}
+	return nil
+}
+
+// splitEntry splits an allowlist entry into context and namespace. Contexts
+// may contain slashes, as on EKS, but namespaces cannot.
+func splitEntry(entry string) (cluster, namespace string) {
+	if i := strings.LastIndexByte(entry, '/'); i >= 0 {
+		return entry[:i], entry[i+1:]
+	}
+	return "", entry
+}
+
+// MayChange reports whether remediation may touch a namespace of a cluster.
+// Entries without a context apply to the default cluster only.
+func (c Config) MayChange(cluster, defaultCluster, namespace string) bool {
+	if !c.EnableRemediation || namespace == "" || namespace == ProtectedNamespace {
+		return false
+	}
+	for _, entry := range c.RemediationNamespaces {
+		wantCluster, ns := splitEntry(entry)
+		if wantCluster == "" {
+			wantCluster = defaultCluster
+		}
+		if ns == namespace && wantCluster == cluster {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckClusters fails if the allowlist names a context that is not available.
+func (c Config) CheckClusters(has func(string) bool) error {
+	for _, entry := range c.RemediationNamespaces {
+		if cluster, _ := splitEntry(entry); cluster != "" && !has(cluster) {
+			return fmt.Errorf("remediation namespace %q: unknown context %q", entry, cluster)
 		}
 	}
 	return nil

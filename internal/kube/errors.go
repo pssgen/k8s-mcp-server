@@ -17,7 +17,9 @@ const (
 	CodeConflict     = "conflict"
 	CodeTokenInvalid = "confirmation_token_invalid"
 	CodeTimeout      = "timeout"
+	CodeUnavailable  = "not_available"
 	CodeCluster      = "cluster_error"
+	CodeInternal     = "internal_error"
 )
 
 // Error is the one error shape tools return. Error() is JSON because MCP

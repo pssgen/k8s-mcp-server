@@ -40,8 +40,11 @@ func run(args []string) error {
 		fmt.Println(version)
 		return nil
 	}
-	client, err := kube.Connect(cfg.Kubeconfig, cfg.Context, "k8s-mcp-server/"+version)
+	clusters, err := kube.Load(cfg.Kubeconfig, cfg.Context, "k8s-mcp-server/"+version)
 	if err != nil {
+		return err
+	}
+	if err := cfg.CheckClusters(clusters.Has); err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -49,7 +52,7 @@ func run(args []string) error {
 	// Stdout belongs to the protocol, so every log line goes to stderr.
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	log.Info("starting", "version", version, "remediation", cfg.EnableRemediation, "remediation_namespaces", cfg.RemediationNamespaces)
-	err = server.New(client, cfg, version, log).Run(ctx, &mcp.StdioTransport{})
+	err = server.New(clusters, cfg, version, log).Run(ctx, &mcp.StdioTransport{})
 	if errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) {
 		return nil
 	}

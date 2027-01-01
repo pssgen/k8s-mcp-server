@@ -1,0 +1,4 @@
+apiVersion: e2e.example.com/v1
+kind: Widget
+metadata: {name: one, namespace: mcp-e2e}
+spec: {color: teal, apiToken: hunter2}

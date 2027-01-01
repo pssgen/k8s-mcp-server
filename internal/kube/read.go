@@ -25,24 +25,35 @@ const (
 	maxLogRead = 32 << 20
 )
 
-// ListPods pages through pods, stopping at MaxScan. incomplete reports that
-// more pods exist than were read.
-func (c *Client) ListPods(ctx context.Context, ns string, opts metav1.ListOptions) (pods []corev1.Pod, incomplete bool, err error) {
+// ListAll pages through a list call, stopping at MaxScan. incomplete reports
+// that more objects exist than were read.
+func ListAll[T any](opts metav1.ListOptions, list func(metav1.ListOptions) (items []T, next string, err error)) (all []T, incomplete bool, err error) {
 	opts.Limit = pageSize
 	for {
-		page, err := c.API.CoreV1().Pods(ns).List(ctx, opts)
+		items, next, err := list(opts)
 		if err != nil {
 			return nil, false, err
 		}
-		pods = append(pods, page.Items...)
-		if page.Continue == "" {
-			return pods, false, nil
+		all = append(all, items...)
+		if next == "" {
+			return all, false, nil
 		}
-		if len(pods) >= MaxScan {
-			return pods, true, nil
+		if len(all) >= MaxScan {
+			return all, true, nil
 		}
-		opts.Continue = page.Continue
+		opts.Continue = next
 	}
+}
+
+// ListPods reads up to MaxScan pods.
+func (c *Client) ListPods(ctx context.Context, ns string, opts metav1.ListOptions) (pods []corev1.Pod, incomplete bool, err error) {
+	return ListAll(opts, func(o metav1.ListOptions) ([]corev1.Pod, string, error) {
+		l, err := c.API.CoreV1().Pods(ns).List(ctx, o)
+		if err != nil {
+			return nil, "", err
+		}
+		return l.Items, l.Continue, nil
+	})
 }
 
 // EventFilter selects events. Empty fields match everything.
