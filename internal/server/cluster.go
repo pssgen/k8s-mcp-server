@@ -149,7 +149,8 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 	}
 	requested := corev1.ResourceList{}
 	counted := false
-	out.Gaps.try(ctx, t.client, "pods on the node", kube.PodsList(""), func() error {
+	b := t.batch()
+	b.try("pods on the node", kube.PodsList(""), func() error {
 		pods, incomplete, err := t.client.ListPods(ctx, "", metav1.ListOptions{FieldSelector: "spec.nodeName=" + n.Name})
 		if err != nil {
 			return err
@@ -171,13 +172,20 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 		return nil
 	})
 	used := map[corev1.ResourceName]string{}
-	out.Gaps.try(ctx, t.client, "current usage", kube.MetricsPermission("get", "nodes", ""), func() error {
+	b.try("current usage", kube.MetricsPermission("get", "nodes", ""), func() error {
 		u, err := t.client.NodeUsage(ctx, n.Name)
 		if err == nil {
 			used[corev1.ResourceCPU], used[corev1.ResourceMemory] = formatCPU(u.CPU), formatMemory(u.Memory)
 		}
 		return err
 	})
+	// Events about nodes are stored in the default namespace.
+	b.try("node events", kube.EventsList(metav1.NamespaceDefault), func() error {
+		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: metav1.NamespaceDefault, Kind: "Node", Name: n.Name})
+		out.Events = summarizeEvents(events, 10)
+		return err
+	})
+	b.wait(&out.Gaps)
 	for _, name := range append(names, corev1.ResourcePods) {
 		capacity, alloc := n.Status.Capacity[name], n.Status.Allocatable[name]
 		r := nodeResource{Resource: string(name), Capacity: capacity.String(), Allocatable: alloc.String(), Used: used[name]}
@@ -189,12 +197,6 @@ func (t *tools) inspectNode(ctx context.Context, in nodeInput) (nodeOutput, erro
 		}
 		out.Resources = append(out.Resources, r)
 	}
-	// Events about nodes are stored in the default namespace.
-	out.Gaps.try(ctx, t.client, "node events", kube.EventsList(metav1.NamespaceDefault), func() error {
-		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: metav1.NamespaceDefault, Kind: "Node", Name: n.Name})
-		out.Events = summarizeEvents(events, 10)
-		return err
-	})
 	return out, nil
 }
 

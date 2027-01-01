@@ -12,6 +12,13 @@ K8S_MCP_E2E_KUBECONFIG="$PWD/e2e.kubeconfig" go test -tags e2e -count=1 ./test/e
 kind delete cluster --name k8s-mcp-e2e --kubeconfig ./e2e.kubeconfig
 ```
 
-Code layout: `internal/kube` (client, RBAC, redaction), `internal/diagnose` (pure rules), `internal/remediate` (previews and tokens), `internal/server` (MCP tools).
+To measure speed, use the cluster that the end-to-end tests prepared. This shows startup time and, for each tool, its response time, API calls and sizes. `-delay` imitates a remote cluster.
+
+```sh
+go build -o bin/ .
+go run ./test/bench -kubeconfig e2e.kubeconfig -server bin/k8s-mcp-server -delay 40ms
+```
+
+Code layout: `internal/kube` (client, RBAC, redaction), `internal/diagnose` and `internal/changes` (pure rules), `internal/remediate` (previews and tokens), `internal/server` (MCP tools).
 
 Not included: HTTP transport, Helm, custom resources, `exec`, applying YAML, metrics and multiple clusters.

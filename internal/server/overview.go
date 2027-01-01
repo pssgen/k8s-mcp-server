@@ -5,10 +5,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"runtime/debug"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -90,18 +88,12 @@ func (s *survey) incomplete(what string, yes bool) {
 func (t *tools) clusterOverview(ctx context.Context, in overviewInput) (overviewOutput, error) {
 	ns := in.Namespace
 	out := overviewOutput{Notice: untrusted, Cluster: t.client.Name, Scope: cmp.Or(ns, "all namespaces"), Problems: []problem{}, Totals: map[string]tally{}}
-	// One early call, so that an unreachable cluster is an error rather than
-	// a report made of gaps.
-	v, err := t.client.API.Discovery().ServerVersion()
-	if err != nil {
-		return out, err
-	}
-	out.Version = v.GitVersion
-
 	var broken brokenPods
 	parts := []func(*survey){
 		func(s *survey) { t.surveyPods(ctx, ns, s, &broken) },
-		func(s *survey) { t.surveyWorkloads(ctx, ns, s) },
+		func(s *survey) { t.surveyWorkloads(ctx, kube.Deployment, ns, s) },
+		func(s *survey) { t.surveyWorkloads(ctx, kube.StatefulSet, ns, s) },
+		func(s *survey) { t.surveyWorkloads(ctx, kube.DaemonSet, ns, s) },
 		func(s *survey) { t.surveyJobs(ctx, ns, s) },
 		func(s *survey) { t.surveyClaims(ctx, ns, s) },
 		func(s *survey) { t.surveyWarnings(ctx, ns, s) },
@@ -109,27 +101,32 @@ func (t *tools) clusterOverview(ctx context.Context, in overviewInput) (overview
 	if ns == "" {
 		parts = append(parts, func(s *survey) { t.surveyNodes(ctx, s) })
 	}
+	b := t.batch()
+	var versionErr error
+	b.run(func(*gaps) {
+		v, err := t.client.API.Discovery().ServerVersion()
+		if versionErr = err; err == nil {
+			out.Version = v.GitVersion
+		}
+	})
 	results := make([]survey, len(parts))
-	var wg sync.WaitGroup
 	for i, part := range parts {
 		results[i].totals = map[string]tally{}
-		wg.Go(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					t.log.Error("overview panicked", "panic", r, "stack", string(debug.Stack()))
-					results[i].gaps = append(results[i].gaps, "part of the overview failed unexpectedly; the server log has the details")
-				}
-			}()
+		b.run(func(g *gaps) {
+			defer func() { *g = append(*g, results[i].gaps...) }()
 			part(&results[i])
 		})
 	}
-	wg.Wait()
+	b.wait(&out.Gaps)
+	// An unreachable cluster is an error rather than a report made of gaps.
+	if versionErr != nil {
+		return out, versionErr
+	}
 	for _, r := range results {
 		out.Problems = append(out.Problems, r.problems...)
 		maps.Copy(out.Totals, r.totals)
 		out.Warnings = append(out.Warnings, r.warnings...)
 		out.Truncated = append(out.Truncated, r.truncated...)
-		out.Gaps = append(out.Gaps, r.gaps...)
 	}
 	out.Problems = broken.attach(out.Problems)
 	rank := map[string]int{"critical": 0, "warning": 1, "info": 2}
@@ -241,7 +238,7 @@ func (b *brokenPods) attach(problems []problem) []problem {
 }
 
 func (t *tools) surveyPods(ctx context.Context, ns string, s *survey, broken *brokenPods) {
-	s.gaps.try(ctx, t.client, "pods", kube.PodsList(ns), func() error {
+	s.gaps.try("pods", kube.PodsList(ns), func() error {
 		pods, more, err := t.client.ListPods(ctx, ns, metav1.ListOptions{})
 		s.incomplete("pods", more)
 		for i := range pods {
@@ -256,7 +253,7 @@ func (t *tools) surveyPods(ctx context.Context, ns string, s *survey, broken *br
 	})
 }
 
-func (t *tools) surveyWorkloads(ctx context.Context, ns string, s *survey) {
+func (t *tools) surveyWorkloads(ctx context.Context, kind, ns string, s *survey) {
 	check := func(what string, w *kube.Workload) {
 		ok := w.Available >= w.Desired
 		s.count(what, ok)
@@ -275,21 +272,19 @@ func (t *tools) surveyWorkloads(ctx context.Context, ns string, s *survey) {
 		}
 		s.problems = append(s.problems, p)
 	}
-	for _, kind := range []string{kube.Deployment, kube.StatefulSet, kube.DaemonSet} {
-		what := strings.ToLower(kind) + "s"
-		s.gaps.try(ctx, t.client, what, kube.WorkloadPermission("list", kind, "", ns), func() error {
-			all, err := t.client.ListWorkloads(ctx, kind, ns)
-			s.incomplete(what, len(all) >= kube.MaxScan)
-			for _, w := range all {
-				check(what, w)
-			}
-			return err
-		})
-	}
+	what := strings.ToLower(kind) + "s"
+	s.gaps.try(what, kube.WorkloadPermission("list", kind, "", ns), func() error {
+		all, err := t.client.ListWorkloads(ctx, kind, ns)
+		s.incomplete(what, len(all) >= kube.MaxScan)
+		for _, w := range all {
+			check(what, w)
+		}
+		return err
+	})
 }
 
 func (t *tools) surveyJobs(ctx context.Context, ns string, s *survey) {
-	s.gaps.try(ctx, t.client, "jobs", kube.WorkloadPermission("list", kube.Job, "", ns), func() error {
+	s.gaps.try("jobs", kube.WorkloadPermission("list", kube.Job, "", ns), func() error {
 		jobs, more, err := kube.ListAll(metav1.ListOptions{}, func(o metav1.ListOptions) ([]batchv1.Job, string, error) {
 			l, err := t.client.API.BatchV1().Jobs(ns).List(ctx, o)
 			if err != nil {
@@ -310,7 +305,7 @@ func (t *tools) surveyJobs(ctx context.Context, ns string, s *survey) {
 }
 
 func (t *tools) surveyClaims(ctx context.Context, ns string, s *survey) {
-	s.gaps.try(ctx, t.client, "volume claims", kube.PVCsList(ns), func() error {
+	s.gaps.try("volume claims", kube.PVCsList(ns), func() error {
 		claims, more, err := kube.ListAll(metav1.ListOptions{}, func(o metav1.ListOptions) ([]corev1.PersistentVolumeClaim, string, error) {
 			l, err := t.client.API.CoreV1().PersistentVolumeClaims(ns).List(ctx, o)
 			if err != nil {
@@ -336,7 +331,7 @@ func (t *tools) surveyClaims(ctx context.Context, ns string, s *survey) {
 }
 
 func (t *tools) surveyNodes(ctx context.Context, s *survey) {
-	s.gaps.try(ctx, t.client, "nodes", kube.NodesList(), func() error {
+	s.gaps.try("nodes", kube.NodesList(), func() error {
 		nodes, more, err := kube.ListAll(metav1.ListOptions{}, func(o metav1.ListOptions) ([]corev1.Node, string, error) {
 			l, err := t.client.API.CoreV1().Nodes().List(ctx, o)
 			if err != nil {
@@ -364,7 +359,7 @@ func (t *tools) surveyNodes(ctx context.Context, s *survey) {
 }
 
 func (t *tools) surveyWarnings(ctx context.Context, ns string, s *survey) {
-	s.gaps.try(ctx, t.client, "events", kube.EventsList(ns), func() error {
+	s.gaps.try("events", kube.EventsList(ns), func() error {
 		events, more, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Type: corev1.EventTypeWarning})
 		s.incomplete("events", more)
 		index := map[string]int{}

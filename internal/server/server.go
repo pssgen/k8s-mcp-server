@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"slices"
+	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/pssgen/k8s-mcp-server/internal/config"
 	"github.com/pssgen/k8s-mcp-server/internal/kube"
@@ -186,15 +188,56 @@ func (t *tools) namespace(ns string) string {
 // gaps collects what could not be read, so that answers say what they lack.
 type gaps []string
 
-// try runs an optional read if p is granted and records a gap otherwise.
-func (g *gaps) try(ctx context.Context, c *kube.Client, what string, p kube.Permission, read func() error) {
-	err := c.Require(ctx, p)
-	if err == nil {
-		err = read()
+// try runs an optional read that needs p, and records a gap if it fails. The
+// read is attempted directly: the API server refuses it if p is missing, which
+// saves asking beforehand.
+func (g *gaps) try(what string, p kube.Permission, read func() error) {
+	err := read()
+	if apierrors.IsForbidden(err) {
+		err = kube.Denied(p)
 	}
 	if err != nil {
 		*g = append(*g, fmt.Sprintf("%s unavailable: %s", what, kube.WrapError(err).Message))
 	}
+}
+
+// batch runs independent reads at the same time. Each read must write only to
+// variables of its own.
+type batch struct {
+	t     *tools
+	wg    sync.WaitGroup
+	parts []*gaps
+}
+
+func (t *tools) batch() *batch { return &batch{t: t} }
+
+// run starts a part that collects gaps of its own.
+func (b *batch) run(part func(*gaps)) {
+	g := &gaps{}
+	b.parts = append(b.parts, g)
+	b.wg.Go(func() {
+		// The handler's own recover does not reach other goroutines.
+		defer func() {
+			if r := recover(); r != nil {
+				b.t.log.Error("read panicked", "panic", r, "stack", string(debug.Stack()))
+				*g = append(*g, "part of the data could not be read because of an internal error; the server log has the details")
+			}
+		}()
+		part(g)
+	})
+}
+
+func (b *batch) try(what string, p kube.Permission, read func() error) {
+	b.run(func(g *gaps) { g.try(what, p, read) })
+}
+
+// wait collects the gaps in the order the parts were started.
+func (b *batch) wait(g *gaps) {
+	b.wg.Wait()
+	for _, part := range b.parts {
+		*g = append(*g, *part...)
+	}
+	b.parts = nil
 }
 
 func limitOr(n, def, most int) (int, error) {

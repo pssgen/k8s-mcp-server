@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	authv1 "k8s.io/api/authorization/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -71,8 +72,42 @@ func (c *Client) Missing(ctx context.Context, perms ...Permission) ([]Permission
 	return missing, nil
 }
 
-// Require fails with a structured error naming every missing permission.
+// grantTTL is how long a granted permission is remembered. Nothing depends on
+// it for safety: the API server checks every request anyway. Refusals are not
+// remembered, so a new grant works at once.
+const grantTTL = time.Minute
+
+// Require checks permissions for a read, remembering grants for a short time.
+// It fails with a structured error naming every missing permission.
 func (c *Client) Require(ctx context.Context, perms ...Permission) error {
+	now := time.Now()
+	var unknown []Permission
+	c.grantMu.Lock()
+	for _, p := range perms {
+		if now.After(c.grants[p]) {
+			unknown = append(unknown, p)
+		}
+	}
+	c.grantMu.Unlock()
+	if len(unknown) == 0 {
+		return nil
+	}
+	if err := c.RequireFresh(ctx, unknown...); err != nil {
+		return err
+	}
+	c.grantMu.Lock()
+	defer c.grantMu.Unlock()
+	if c.grants == nil || len(c.grants) > 10_000 {
+		c.grants = map[Permission]time.Time{}
+	}
+	for _, p := range unknown {
+		c.grants[p] = now.Add(grantTTL)
+	}
+	return nil
+}
+
+// RequireFresh is Require without memory. Remediation uses it.
+func (c *Client) RequireFresh(ctx context.Context, perms ...Permission) error {
 	missing, err := c.Missing(ctx, perms...)
 	if err != nil {
 		return err
@@ -80,6 +115,11 @@ func (c *Client) Require(ctx context.Context, perms ...Permission) error {
 	if len(missing) == 0 {
 		return nil
 	}
+	return Denied(missing...)
+}
+
+// Denied is the error for missing permissions.
+func Denied(missing ...Permission) *Error {
 	names := make([]string, len(missing))
 	for i, p := range missing {
 		names[i] = p.String()

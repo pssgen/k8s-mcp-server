@@ -115,11 +115,12 @@ func (t *tools) describeWorkload(ctx context.Context, in workloadInput) (workloa
 	}
 
 	// owners holds the UIDs whose pods belong to this workload.
+	b := t.batch()
 	owners := map[string]bool{string(w.UID): true}
 	switch kind {
 	case kube.Deployment:
 		delete(owners, string(w.UID))
-		out.Gaps.try(ctx, t.client, "revisions", kube.ReplicaSetsList(ns), func() error {
+		b.try("revisions", kube.ReplicaSetsList(ns), func() error {
 			sets, err := t.replicaSets(ctx, w)
 			if err != nil {
 				return err
@@ -131,7 +132,7 @@ func (t *tools) describeWorkload(ctx context.Context, in workloadInput) (workloa
 			return nil
 		})
 	case kube.StatefulSet, kube.DaemonSet:
-		out.Gaps.try(ctx, t.client, "revisions", kube.Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}, func() error {
+		b.try("revisions", kube.Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}, func() error {
 			l, err := t.client.API.AppsV1().ControllerRevisions(ns).List(ctx, metav1.ListOptions{LabelSelector: out.Selector})
 			if err != nil {
 				return err
@@ -148,7 +149,26 @@ func (t *tools) describeWorkload(ctx context.Context, in workloadInput) (workloa
 		s.Name = ""
 		out.Job = &s
 	case kube.CronJob:
-		out.CronJob = t.describeCronJob(ctx, w.CronJob, &out.Gaps)
+		b.run(func(g *gaps) { out.CronJob = t.describeCronJob(ctx, w.CronJob, g) })
+	}
+	var pods []corev1.Pod
+	if out.Selector != "" {
+		b.try("pods", kube.PodsList(ns), func() (err error) {
+			pods, _, err = t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: out.Selector})
+			return err
+		})
+	}
+	b.try("events", kube.EventsList(ns), func() error {
+		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: kind, Name: w.Name})
+		out.Events = summarizeEvents(events, 10)
+		return err
+	})
+	b.wait(&out.Gaps)
+	for i := range pods {
+		o := metav1.GetControllerOf(&pods[i])
+		if s := summarize(&pods[i]); o != nil && owners[string(o.UID)] && !s.Healthy && len(out.UnhealthyPods) < 20 {
+			out.UnhealthyPods = append(out.UnhealthyPods, s)
+		}
 	}
 	slices.SortFunc(out.Revisions, func(a, b revision) int { return cmp.Compare(b.Revision, a.Revision) })
 	if len(out.Revisions) > 0 {
@@ -156,24 +176,6 @@ func (t *tools) describeWorkload(ctx context.Context, in workloadInput) (workloa
 		out.Revisions[0].Current = true
 	}
 
-	// Without an owner or a selector, the pods cannot be told apart.
-	if out.Selector != "" && len(owners) > 0 {
-		out.Gaps.try(ctx, t.client, "pods", kube.PodsList(ns), func() error {
-			pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: out.Selector})
-			for i := range pods {
-				o := metav1.GetControllerOf(&pods[i])
-				if s := summarize(&pods[i]); o != nil && owners[string(o.UID)] && !s.Healthy && len(out.UnhealthyPods) < 20 {
-					out.UnhealthyPods = append(out.UnhealthyPods, s)
-				}
-			}
-			return err
-		})
-	}
-	out.Gaps.try(ctx, t.client, "events", kube.EventsList(ns), func() error {
-		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: kind, Name: w.Name})
-		out.Events = summarizeEvents(events, 10)
-		return err
-	})
 	return out, nil
 }
 
@@ -223,7 +225,7 @@ func (t *tools) describeCronJob(ctx context.Context, c *batchv1.CronJob, g *gaps
 	if c.Spec.TimeZone != nil {
 		out.TimeZone = *c.Spec.TimeZone
 	}
-	g.try(ctx, t.client, "recent jobs", kube.WorkloadPermission("list", kube.Job, "", c.Namespace), func() error {
+	g.try("recent jobs", kube.WorkloadPermission("list", kube.Job, "", c.Namespace), func() error {
 		jobs, err := t.client.API.BatchV1().Jobs(c.Namespace).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return err

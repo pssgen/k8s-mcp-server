@@ -78,9 +78,25 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 	if w.Selector != nil {
 		selector = metav1.FormatLabelSelector(w.Selector)
 	}
+	b := t.batch()
+	var pods []corev1.Pod
+	listPods := func() {
+		b.try("pods", kube.PodsList(ns), func() (err error) {
+			pods, _, err = t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: selector})
+			return err
+		})
+	}
+	var events []corev1.Event
+	b.try("events", kube.EventsList(ns), func() (err error) {
+		events, _, err = t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns})
+		return err
+	})
+	if selector != "" {
+		listPods()
+	}
 	switch w.Kind {
 	case kube.Deployment:
-		g.try(ctx, t.client, "replica sets", kube.ReplicaSetsList(ns), func() error {
+		b.try("replica sets", kube.ReplicaSetsList(ns), func() error {
 			sets, err := t.replicaSets(ctx, w)
 			for _, rs := range sets {
 				owners[string(rs.UID)], makers[string(rs.UID)] = true, true
@@ -88,7 +104,7 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 			return err
 		})
 	case kube.CronJob:
-		g.try(ctx, t.client, "jobs", kube.WorkloadPermission("list", kube.Job, "", ns), func() error {
+		b.try("jobs", kube.WorkloadPermission("list", kube.Job, "", ns), func() error {
 			l, err := api.BatchV1().Jobs(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -105,27 +121,7 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 			return nil
 		})
 	}
-	if selector != "" {
-		g.try(ctx, t.client, "pods", kube.PodsList(ns), func() error {
-			pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: selector})
-			pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool {
-				o := metav1.GetControllerOf(&p)
-				return o == nil || !owners[string(o.UID)]
-			})
-			in.Groups = t.diagnoseGroups(ctx, pods, g)
-			return err
-		})
-	}
-	g.try(ctx, t.client, "events", kube.EventsList(ns), func() error {
-		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns})
-		for _, e := range events {
-			if makers[string(e.InvolvedObject.UID)] {
-				in.Events = append(in.Events, e)
-			}
-		}
-		return err
-	})
-	g.try(ctx, t.client, "quotas", quotasList(ns), func() error {
+	b.try("quotas", quotasList(ns), func() error {
 		l, err := api.CoreV1().ResourceQuotas(ns).List(ctx, metav1.ListOptions{})
 		if err == nil {
 			in.Quotas = l.Items
@@ -133,7 +129,7 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 		return err
 	})
 	if w.Rolling() {
-		g.try(ctx, t.client, "disruption budgets", budgetsList(ns), func() error {
+		b.try("disruption budgets", budgetsList(ns), func() error {
 			l, err := api.PolicyV1().PodDisruptionBudgets(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -147,7 +143,7 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 		})
 	}
 	if w.Scalable() {
-		g.try(ctx, t.client, "autoscalers", autoscalersList(ns), func() error {
+		b.try("autoscalers", autoscalersList(ns), func() error {
 			l, err := api.AutoscalingV2().HorizontalPodAutoscalers(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -160,6 +156,21 @@ func (t *tools) collectWorkload(ctx context.Context, w *kube.Workload, g *gaps) 
 			return nil
 		})
 	}
+	b.wait(g)
+	if w.CronJob != nil && selector != "" { // known only from the latest job
+		listPods()
+		b.wait(g)
+	}
+	for _, e := range events {
+		if makers[string(e.InvolvedObject.UID)] {
+			in.Events = append(in.Events, e)
+		}
+	}
+	pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool {
+		o := metav1.GetControllerOf(&p)
+		return o == nil || !owners[string(o.UID)]
+	})
+	in.Groups = t.diagnoseGroups(ctx, pods, g)
 	return in
 }
 
@@ -195,9 +206,11 @@ func (t *tools) diagnoseGroups(ctx context.Context, pods []corev1.Pod, g *gaps) 
 		*g = append(*g, fmt.Sprintf("pods fail in %d different ways; only the %d most common were examined", len(out), maxGroups))
 		out = out[:maxGroups]
 	}
+	b := t.batch()
 	for i := range out {
-		out[i].Findings = diagnose.Diagnose(t.collectPod(ctx, newest[out[i].Status], g))
+		b.run(func(g *gaps) { out[i].Findings = diagnose.Diagnose(t.collectPod(ctx, newest[out[i].Status], g)) })
 	}
+	b.wait(g)
 	return out
 }
 

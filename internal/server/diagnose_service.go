@@ -65,21 +65,29 @@ func (t *tools) diagnoseService(ctx context.Context, in diagnoseServiceInput) (d
 		if err != nil {
 			return out, err
 		}
-		data := t.collectService(ctx, svc, &out.Gaps)
-		out.Gaps.try(ctx, t.client, "ingresses", netPermission("list", "ingresses", ns), func() error {
-			l, err := api.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
-			if err != nil {
-				return err
-			}
-			for i := range l.Items {
-				if slices.ContainsFunc(diagnose.Backends(&l.Items[i]), func(b netv1.IngressServiceBackend) bool { return b.Name == svc.Name }) {
-					data.Ingresses = append(data.Ingresses, l.Items[i])
+		var data, entry diagnose.ServiceInput
+		var routes []diagnose.Route
+		b := t.batch()
+		b.run(func(g *gaps) { data = t.collectService(ctx, svc, g) })
+		b.run(func(g *gaps) {
+			g.try("ingresses", netPermission("list", "ingresses", ns), func() error {
+				l, err := api.NetworkingV1().Ingresses(ns).List(ctx, metav1.ListOptions{})
+				if err != nil {
+					return err
 				}
-			}
-			return nil
+				for i := range l.Items {
+					if slices.ContainsFunc(diagnose.Backends(&l.Items[i]), func(b netv1.IngressServiceBackend) bool { return b.Name == svc.Name }) {
+						entry.Ingresses = append(entry.Ingresses, l.Items[i])
+					}
+				}
+				return nil
+			})
+			t.collectIngressContext(ctx, ns, &entry, g)
 		})
-		t.collectIngressContext(ctx, ns, &data, &out.Gaps)
-		data.Routes = t.routes(ctx, ns, svc.Name, &out.Gaps)
+		b.run(func(g *gaps) { routes = t.routes(ctx, ns, svc.Name, g) })
+		b.wait(&out.Gaps)
+		data.Routes = routes
+		data.Ingresses, data.IngressClasses, data.ClassesKnown, data.Certificates = entry.Ingresses, entry.IngressClasses, entry.ClassesKnown, entry.Certificates
 		out.Path, out.Findings = diagnose.Service(data)
 	case "ingress", "ingresses", "ing":
 		out.Kind = "Ingress"
@@ -140,6 +148,9 @@ func (t *tools) diagnoseService(ctx context.Context, in diagnoseServiceInput) (d
 		out.Path[i].Detail = kube.Redact(out.Path[i].Detail)
 	}
 	out.Verdict = "The path from entry point to pods looks intact. This checks configuration and readiness, not live connections."
+	if len(out.Gaps) > 0 {
+		out.Verdict = "No fault found, but parts of the path could not be checked; see gaps."
+	}
 	if len(out.Findings) > 0 {
 		f := out.Findings[0]
 		out.Verdict = fmt.Sprintf("%s (%s confidence): %s", f.Cause, f.Confidence, f.Summary)
@@ -151,7 +162,8 @@ func (t *tools) diagnoseService(ctx context.Context, in diagnoseServiceInput) (d
 func (t *tools) collectService(ctx context.Context, svc *corev1.Service, g *gaps) diagnose.ServiceInput {
 	api, ns := t.client.API, svc.Namespace
 	in := diagnose.ServiceInput{Now: time.Now(), Service: svc}
-	g.try(ctx, t.client, "cluster DNS", kube.PodsList(metav1.NamespaceSystem), func() error {
+	b := t.batch()
+	b.try("cluster DNS", kube.PodsList(metav1.NamespaceSystem), func() error {
 		pods, _, err := t.client.ListPods(ctx, metav1.NamespaceSystem, metav1.ListOptions{LabelSelector: "k8s-app=kube-dns"})
 		if err != nil || len(pods) == 0 { // some clusters run DNS elsewhere
 			return err
@@ -166,9 +178,10 @@ func (t *tools) collectService(ctx context.Context, svc *corev1.Service, g *gaps
 		return nil
 	})
 	if svc.Spec.Type == corev1.ServiceTypeExternalName {
+		b.wait(g)
 		return in
 	}
-	g.try(ctx, t.client, "endpoints", kube.Permission{Verb: "list", Group: "discovery.k8s.io", Resource: "endpointslices", Namespace: ns}, func() error {
+	b.try("endpoints", kube.Permission{Verb: "list", Group: "discovery.k8s.io", Resource: "endpointslices", Namespace: ns}, func() error {
 		l, err := api.DiscoveryV1().EndpointSlices(ns).List(ctx, metav1.ListOptions{LabelSelector: discoveryv1.LabelServiceName + "=" + svc.Name})
 		if err == nil {
 			in.Slices, in.SlicesKnown = l.Items, true
@@ -176,42 +189,46 @@ func (t *tools) collectService(ctx context.Context, svc *corev1.Service, g *gaps
 		return err
 	})
 	if len(svc.Spec.Selector) == 0 {
+		b.wait(g)
 		return in
 	}
-	g.try(ctx, t.client, "pods", kube.PodsList(ns), func() error {
-		pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(svc.Spec.Selector).String()})
-		if err != nil {
-			return err
-		}
-		// Finished and terminating pods never receive traffic.
-		in.Pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool {
-			return p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+	b.run(func(g *gaps) {
+		g.try("pods", kube.PodsList(ns), func() error {
+			pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(svc.Spec.Selector).String()})
+			if err != nil {
+				return err
+			}
+			// Finished and terminating pods never receive traffic.
+			in.Pods = slices.DeleteFunc(pods, func(p corev1.Pod) bool {
+				return p.DeletionTimestamp != nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+			})
+			in.PodsKnown = true
+			for _, group := range t.diagnoseGroups(ctx, in.Pods, g) {
+				for _, f := range group.Findings {
+					f.Object, f.AffectedPods, f.ExamplePod = "Pod/"+group.Example, group.Count, group.Example
+					in.PodFindings = append(in.PodFindings, f)
+				}
+			}
+			return nil
 		})
-		in.PodsKnown = true
-		for _, group := range t.diagnoseGroups(ctx, in.Pods, g) {
-			for _, f := range group.Findings {
-				f.Object, f.AffectedPods, f.ExamplePod = "Pod/"+group.Example, group.Count, group.Example
-				in.PodFindings = append(in.PodFindings, f)
+		if in.PodsKnown && len(in.Pods) == 0 {
+			for _, kind := range []string{kube.Deployment, kube.StatefulSet, kube.DaemonSet} {
+				g.try(strings.ToLower(kind)+"s", kube.WorkloadPermission("list", kind, "", ns), func() error {
+					ws, err := t.client.ListWorkloads(ctx, kind, ns)
+					in.Workloads = append(in.Workloads, ws...)
+					return err
+				})
 			}
 		}
-		return nil
 	})
-	if in.PodsKnown && len(in.Pods) == 0 {
-		for _, kind := range []string{kube.Deployment, kube.StatefulSet, kube.DaemonSet} {
-			g.try(ctx, t.client, strings.ToLower(kind)+"s", kube.WorkloadPermission("list", kind, "", ns), func() error {
-				ws, err := t.client.ListWorkloads(ctx, kind, ns)
-				in.Workloads = append(in.Workloads, ws...)
-				return err
-			})
-		}
-	}
-	g.try(ctx, t.client, "network policies", netPermission("list", "networkpolicies", ns), func() error {
+	b.try("network policies", netPermission("list", "networkpolicies", ns), func() error {
 		l, err := api.NetworkingV1().NetworkPolicies(ns).List(ctx, metav1.ListOptions{})
 		if err == nil {
 			in.Policies, in.PoliciesKnown = l.Items, true
 		}
 		return err
 	})
+	b.wait(g)
 	return in
 }
 
@@ -220,7 +237,7 @@ func (t *tools) collectIngressContext(ctx context.Context, ns string, in *diagno
 	if len(in.Ingresses) == 0 {
 		return
 	}
-	g.try(ctx, t.client, "ingress classes", netPermission("list", "ingressclasses", ""), func() error {
+	g.try("ingress classes", netPermission("list", "ingressclasses", ""), func() error {
 		l, err := t.client.API.NetworkingV1().IngressClasses().List(ctx, metav1.ListOptions{})
 		if err == nil {
 			in.IngressClasses, in.ClassesKnown = l.Items, true
@@ -294,7 +311,7 @@ func (t *tools) customObjects(ctx context.Context, kind, ns string, g *gaps) []u
 		return nil
 	}
 	var out []unstructured.Unstructured
-	g.try(ctx, t.client, kind, r.Permission("list", ns), func() error {
+	g.try(kind, r.Permission("list", ns), func() error {
 		l, err := t.client.Dynamic.Resource(r.GroupVersionResource).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if apierrors.IsNotFound(err) {
 			return nil

@@ -35,6 +35,9 @@ type Client struct {
 	resetMapper func()
 	resetMu     sync.Mutex
 	lastReset   time.Time
+
+	grantMu sync.Mutex
+	grants  map[Permission]time.Time // when each remembered grant expires
 }
 
 // ClusterInfo describes a configured cluster without contacting it.
@@ -183,7 +186,9 @@ func connect(rules *clientcmd.ClientConfigLoadingRules, contextName, userAgent s
 		return nil, fmt.Errorf("read default namespace: %w", err)
 	}
 	cfg.UserAgent = userAgent
-	cfg.QPS, cfg.Burst = 50, 100
+	// One call reads many things at once. The API server has its own fairness
+	// limits, so these only need to stop runaway loops.
+	cfg.QPS, cfg.Burst = 100, 200
 	// Deprecation warnings would otherwise be printed for every call.
 	cfg.WarningHandler = rest.NoWarnings{}
 	return NewClient(cfg, ns)
@@ -191,7 +196,11 @@ func connect(rules *clientcmd.ClientConfigLoadingRules, contextName, userAgent s
 
 // NewClient builds a client from a REST configuration.
 func NewClient(cfg *rest.Config, defaultNamespace string) (*Client, error) {
-	api, err := kubernetes.NewForConfig(cfg)
+	// Built-in types travel as protobuf, which is smaller and faster to parse.
+	typed := rest.CopyConfig(cfg)
+	typed.ContentType = "application/vnd.kubernetes.protobuf"
+	typed.AcceptContentTypes = "application/vnd.kubernetes.protobuf,application/json"
+	api, err := kubernetes.NewForConfig(typed)
 	if err != nil {
 		return nil, fmt.Errorf("create Kubernetes client: %w", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -243,8 +244,11 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 		return out, err
 	}
 	out.Pod = summarize(pod)
-	data := t.collectPod(ctx, pod, &out.Gaps)
-	out.Workload = t.topOwner(ctx, pod, &out.Gaps)
+	var data diagnose.Input
+	b := t.batch()
+	b.run(func(g *gaps) { data = t.collectPod(ctx, pod, g) })
+	b.run(func(g *gaps) { out.Workload = t.topOwner(ctx, pod, g) })
+	b.wait(&out.Gaps)
 	out.Findings = append(out.Findings, redactFindings(diagnose.Diagnose(data))...)
 	return out, nil
 }
@@ -253,14 +257,16 @@ func (t *tools) diagnosePod(ctx context.Context, in diagnoseInput) (diagnoseOutp
 // gap.
 func (t *tools) collectPod(ctx context.Context, pod *corev1.Pod, g *gaps) diagnose.Input {
 	api, ns := t.client.API, pod.Namespace
+	b := t.batch()
+	var mu sync.Mutex // guards the maps in data
 	data := diagnose.Input{Now: time.Now(), Pod: pod, Claims: map[string]*corev1.PersistentVolumeClaim{}, Logs: map[string]string{}}
 
-	g.try(ctx, t.client, "events", kube.EventsList(ns), func() (err error) {
+	b.try("events", kube.EventsList(ns), func() (err error) {
 		data.Events, _, err = t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns, Kind: "Pod", Name: pod.Name, UID: string(pod.UID)})
 		return err
 	})
 	if pod.Spec.NodeName != "" {
-		g.try(ctx, t.client, "node", kube.NodesGet(), func() (err error) {
+		b.try("node", kube.NodesGet(), func() (err error) {
 			data.Node, err = api.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
 			return err
 		})
@@ -270,32 +276,38 @@ func (t *tools) collectPod(ctx context.Context, pod *corev1.Pod, g *gaps) diagno
 			continue
 		}
 		name := v.PersistentVolumeClaim.ClaimName
-		g.try(ctx, t.client, "volume claim "+name, kube.PVCsGet(ns), func() error {
+		b.try("volume claim "+name, kube.PVCsGet(ns), func() error {
 			pvc, err := api.CoreV1().PersistentVolumeClaims(ns).Get(ctx, name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				pvc, err = nil, nil
 			}
 			if err == nil {
+				mu.Lock()
 				data.Claims[name] = pvc
+				mu.Unlock()
 			}
 			return err
 		})
 	}
+	logged := 0
 	for _, s := range append(slices.Clone(pod.Status.InitContainerStatuses), pod.Status.ContainerStatuses...) {
 		current, last := s.State.Terminated, s.LastTerminationState.Terminated
-		if current == nil && last == nil || current != nil && current.ExitCode == 0 || len(data.Logs) >= 5 {
+		if current == nil && last == nil || current != nil && current.ExitCode == 0 || logged >= 5 {
 			continue
 		}
+		logged++
 		lines := int64(50)
 		opts := corev1.PodLogOptions{Container: s.Name, TailLines: &lines, Previous: current == nil}
-		g.try(ctx, t.client, "logs of "+s.Name, kube.PodLogs(ns), func() error {
+		b.try("logs of "+s.Name, kube.PodLogs(ns), func() error {
 			logs, err := t.client.PodLogs(ctx, ns, pod.Name, opts)
+			mu.Lock()
 			data.Logs[s.Name] = logs.Text
+			mu.Unlock()
 			return err
 		})
 	}
 	if diagnose.ExtendedShortage(pod) {
-		g.try(ctx, t.client, "nodes", kube.NodesList(), func() error {
+		b.try("nodes", kube.NodesList(), func() error {
 			l, err := api.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 			if err == nil {
 				data.Nodes = l.Items
@@ -303,6 +315,7 @@ func (t *tools) collectPod(ctx context.Context, pod *corev1.Pod, g *gaps) diagno
 			return err
 		})
 	}
+	b.wait(g)
 	return data
 }
 
@@ -312,7 +325,7 @@ func (t *tools) topOwner(ctx context.Context, pod *corev1.Pod, g *gaps) (name st
 	if o := metav1.GetControllerOf(pod); o != nil {
 		name = o.Kind + "/" + o.Name
 		if o.Kind == "ReplicaSet" {
-			g.try(ctx, t.client, "owning deployment", kube.ReplicaSetsGet(ns), func() error {
+			g.try("owning deployment", kube.ReplicaSetsGet(ns), func() error {
 				rs, err := api.AppsV1().ReplicaSets(ns).Get(ctx, o.Name, metav1.GetOptions{})
 				if err == nil {
 					if d := metav1.GetControllerOf(rs); d != nil {

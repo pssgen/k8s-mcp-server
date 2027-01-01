@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	pageSize = 500
+	pageSize = 1000
 	// MaxScan bounds how many objects one list call reads.
 	MaxScan = 5000
 	// MaxLogBytes bounds returned log text; the newest bytes are kept.

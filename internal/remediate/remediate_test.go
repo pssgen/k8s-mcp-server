@@ -265,3 +265,16 @@ func TestTokenIsBoundToTheCluster(t *testing.T) {
 	wantCode(t, err, kube.CodeTokenInvalid)
 	f.wantWrites(t, 0)
 }
+
+func TestPermissionsAreCheckedAfresh(t *testing.T) {
+	ctx := context.Background()
+	f := setup(t)
+	p, err := f.RestartWorkload(ctx, Target{Namespace: "app", Name: "web"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deny = true // revoked between preview and apply
+	_, err = f.RestartWorkload(ctx, Target{Namespace: "app", Name: "web", ConfirmationToken: p.ConfirmationToken}, "")
+	wantCode(t, err, kube.CodeForbidden)
+	f.wantWrites(t, 0)
+}

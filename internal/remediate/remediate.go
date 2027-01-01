@@ -122,7 +122,7 @@ func (m *Manager) execute(ctx context.Context, t Target, a action) (res Result, 
 			return res, err
 		}
 	}
-	if err = c.Require(ctx, a.permissions...); err != nil {
+	if err = c.RequireFresh(ctx, a.permissions...); err != nil {
 		return res, err
 	}
 	res = Result{Action: a.name, Cluster: cluster, Object: object}

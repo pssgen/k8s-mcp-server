@@ -154,15 +154,15 @@ func (t *tools) resourceUsage(ctx context.Context, in usageInput) (usageOutput, 
 	if err := t.client.Require(ctx, kube.MetricsPermission("list", what, ns)); err != nil {
 		return out, err
 	}
-	usage, err := t.client.ListUsage(ctx, what, ns)
-	if err != nil {
-		return out, err
-	}
+	b := t.batch()
+	var usage []kube.Usage
+	var usageErr error
+	b.run(func(*gaps) { usage, usageErr = t.client.ListUsage(ctx, what, ns) })
 	// ceilings holds what each pod or node may use at most.
 	type ceiling struct{ cpu, memory resource.Quantity }
 	ceilings := map[string]ceiling{}
 	if what == "nodes" {
-		out.Gaps.try(ctx, t.client, "allocatable resources", kube.NodesList(), func() error {
+		b.try("allocatable resources", kube.NodesList(), func() error {
 			nodes, err := t.client.API.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -173,13 +173,17 @@ func (t *tools) resourceUsage(ctx context.Context, in usageInput) (usageOutput, 
 			return nil
 		})
 	} else {
-		out.Gaps.try(ctx, t.client, "limits", kube.PodsList(ns), func() error {
+		b.try("limits", kube.PodsList(ns), func() error {
 			pods, _, err := t.client.ListPods(ctx, ns, metav1.ListOptions{})
 			for i := range pods {
 				ceilings[pods[i].Namespace+"/"+pods[i].Name] = ceiling{podLimit(&pods[i], corev1.ResourceCPU), podLimit(&pods[i], corev1.ResourceMemory)}
 			}
 			return err
 		})
+	}
+	b.wait(&out.Gaps)
+	if usageErr != nil {
+		return out, usageErr
 	}
 	slices.SortFunc(usage, func(a, b kube.Usage) int {
 		byUse := b.CPU.Cmp(a.CPU)

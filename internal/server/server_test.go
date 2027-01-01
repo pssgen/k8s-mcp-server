@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	netv1 "k8s.io/api/networking/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,6 +93,12 @@ func connectTo(t *testing.T, cfg config.Config, others []*kube.Client, denied ..
 		return true, r, nil
 	})
 	cfg.RequestTimeout = 10 * time.Second
+	api.PrependReactor("*", "*", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if r := a.GetResource(); slices.Contains(denied, a.GetVerb()+" "+r.Resource) {
+			return true, nil, apierrors.NewForbidden(r.GroupResource(), "", errors.New("no RBAC rule"))
+		}
+		return false, nil, nil
+	})
 	usage := func(kind, ns, name string, body map[string]any) *unstructured.Unstructured {
 		body["apiVersion"], body["kind"], body["metadata"] = "metrics.k8s.io/v1beta1", kind, map[string]any{"name": name, "namespace": ns}
 		return &unstructured.Unstructured{Object: body}
@@ -249,10 +258,17 @@ func TestErrorsAreStructured(t *testing.T) {
 			}
 		}
 	}
+	blind, _ := connect(t, config.Config{}, "list pods", "list endpointslices")
+	if out, _ := call(t, blind, "diagnose_service", map[string]any{"name": "web"}); !strings.Contains(fmt.Sprint(out["verdict"]), "could not be checked") {
+		t.Errorf("a path that could not be read must not look intact: %v", out["verdict"])
+	}
 	// Optional data that is denied becomes a stated gap, not a failure.
 	out, isErr := call(t, c, "diagnose_pod_failure", map[string]any{"pod": "web-rs-1"})
 	if g, _ := out["gaps"].([]any); isErr || len(g) != 2 {
 		t.Errorf("want gaps for events and node, got %v", out["gaps"])
+	}
+	if b, _ := json.Marshal(out["gaps"]); string(b) != `["events unavailable: missing permission to list events in namespace app","node unavailable: missing permission to get nodes (cluster-wide)"]` {
+		t.Errorf("gaps must name the permission, in a stable order: %s", b)
 	}
 }
 

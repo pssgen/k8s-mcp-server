@@ -69,18 +69,25 @@ func (t *tools) whatChanged(ctx context.Context, in changesInput) (changesOutput
 		}
 		workloads = []*kube.Workload{w}
 	} else {
-		for _, kind := range kinds {
-			out.Gaps.try(ctx, t.client, strings.ToLower(kind)+"s", kube.WorkloadPermission("list", kind, "", ns), func() error {
-				ws, err := t.client.ListWorkloads(ctx, kind, ns)
-				workloads = append(workloads, ws...)
+		lists := make([][]*kube.Workload, len(kinds))
+		b := t.batch()
+		for i, kind := range kinds {
+			b.try(strings.ToLower(kind)+"s", kube.WorkloadPermission("list", kind, "", ns), func() (err error) {
+				lists[i], err = t.client.ListWorkloads(ctx, kind, ns)
 				return err
 			})
 		}
+		b.wait(&out.Gaps)
+		workloads = slices.Concat(lists...)
 	}
 	var all []changes.Entry
-	all = append(all, t.rollouts(ctx, ns, workloads, &out.Gaps)...)
-	all = append(all, t.edits(ctx, ns, in.Name, workloads, &out.Gaps)...)
-	all = append(all, t.eventEntries(ctx, ns, in.Name, workloads, &out.Gaps)...)
+	parts := make([][]changes.Entry, 3)
+	b := t.batch()
+	b.run(func(g *gaps) { parts[0] = t.rollouts(ctx, ns, workloads, g) })
+	b.run(func(g *gaps) { parts[1] = t.edits(ctx, ns, in.Name, workloads, g) })
+	b.run(func(g *gaps) { parts[2] = t.eventEntries(ctx, ns, in.Name, workloads, g) })
+	b.wait(&out.Gaps)
+	all = slices.Concat(parts...)
 	all = slices.DeleteFunc(all, func(e changes.Entry) bool { return e.Time.Before(since) })
 	for i := range all {
 		all[i].Time = all[i].Time.UTC()
@@ -111,7 +118,7 @@ func (t *tools) rollouts(ctx context.Context, ns string, workloads []*kube.Workl
 		others = others || w.Kind != kube.Deployment
 	}
 	if deployments {
-		g.try(ctx, t.client, "deployment revisions", kube.ReplicaSetsList(ns), func() error {
+		g.try("deployment revisions", kube.ReplicaSetsList(ns), func() error {
 			l, err := t.client.API.AppsV1().ReplicaSets(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -125,7 +132,7 @@ func (t *tools) rollouts(ctx context.Context, ns string, workloads []*kube.Workl
 		})
 	}
 	if others {
-		g.try(ctx, t.client, "other revisions", kube.Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}, func() error {
+		g.try("other revisions", kube.Permission{Verb: "list", Group: "apps", Resource: "controllerrevisions", Namespace: ns}, func() error {
 			l, err := t.client.API.AppsV1().ControllerRevisions(ns).List(ctx, metav1.ListOptions{})
 			if err != nil {
 				return err
@@ -208,14 +215,15 @@ func (t *tools) edits(ctx context.Context, ns, only string, workloads []*kube.Wo
 			refs[name] = true
 		}
 	}
-	var out []changes.Entry
-	for _, kind := range edited {
+	found := make([][]changes.Entry, len(edited))
+	b := t.batch()
+	for i, kind := range edited {
 		r, err := t.client.Resolve(kind)
 		if err != nil {
 			*g = append(*g, kind+" unavailable: "+kube.WrapError(err).Message)
 			continue
 		}
-		g.try(ctx, t.client, kind, r.Permission("list", ns), func() error {
+		b.try(kind, r.Permission("list", ns), func() error {
 			objects, err := t.client.ListMetadata(ctx, r, ns)
 			for _, o := range objects {
 				if o.Name == "kube-root-ca.crt" || only != "" && r.Kind == "ConfigMap" && !refs[o.Name] ||
@@ -226,19 +234,20 @@ func (t *tools) edits(ctx context.Context, ns, only string, workloads []*kube.Wo
 				if r.Kind == "ConfigMap" {
 					e.Type = "config"
 				}
-				out = append(out, e)
+				found[i] = append(found[i], e)
 				if last, by := lastWrite(o.ManagedFields); last.Sub(o.CreationTimestamp.Time) > time.Second {
 					e.Time, e.Summary = last, "changed by "+by
 					if r.Kind == "ConfigMap" {
 						e.Summary += "; pods that read it as environment variables keep the old values until they restart"
 					}
-					out = append(out, e)
+					found[i] = append(found[i], e)
 				}
 			}
 			return err
 		})
 	}
-	return out
+	b.wait(g)
+	return slices.Concat(found...)
 }
 
 // lastWrite returns the newest write that is not a status update.
@@ -294,7 +303,8 @@ func (t *tools) eventEntries(ctx context.Context, ns, only string, workloads []*
 		// Pods and ReplicaSets are named after their workload.
 		return slices.ContainsFunc(workloads, func(w *kube.Workload) bool { return name == w.Name || strings.HasPrefix(name, w.Name+"-") })
 	}
-	g.try(ctx, t.client, "events", kube.EventsList(ns), func() error {
+	b := t.batch()
+	b.try("events", kube.EventsList(ns), func() error {
 		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: ns})
 		seen := map[string]int{}
 		for i := range events {
@@ -335,16 +345,18 @@ func (t *tools) eventEntries(ctx context.Context, ns, only string, workloads []*
 		}
 		return err
 	})
-	g.try(ctx, t.client, "node events", kube.EventsList(metav1.NamespaceDefault), func() error {
+	var nodes []changes.Entry
+	b.try("node events", kube.EventsList(metav1.NamespaceDefault), func() error {
 		events, _, err := t.client.ListEvents(ctx, kube.EventFilter{Namespace: metav1.NamespaceDefault, Kind: "Node"})
 		for i := range events {
 			if e := &events[i]; e.Type == corev1.EventTypeWarning || e.Reason == "NodeNotReady" || e.Reason == "NodeNotSchedulable" {
-				out = append(out, changes.Entry{Time: firstSeen(e), Type: "node", Object: "Node/" + e.InvolvedObject.Name, Summary: e.Reason + ": " + kube.Redact(e.Message)})
+				nodes = append(nodes, changes.Entry{Time: firstSeen(e), Type: "node", Object: "Node/" + e.InvolvedObject.Name, Summary: e.Reason + ": " + kube.Redact(e.Message)})
 			}
 		}
 		return err
 	})
-	return out
+	b.wait(g)
+	return append(out, nodes...)
 }
 
 func firstSeen(e *corev1.Event) time.Time {
