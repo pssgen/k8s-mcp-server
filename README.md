@@ -118,3 +118,7 @@ kind delete cluster --name k8s-mcp-e2e --kubeconfig ./e2e.kubeconfig
 Code layout: `internal/kube` (client, RBAC, redaction), `internal/diagnose` (pure rules), `internal/remediate` (previews and tokens), `internal/server` (MCP tools).
 
 Not included: HTTP transport, Helm, custom resources, `exec`, applying YAML, metrics and multiple clusters.
+
+## License
+
+[Apache 2.0](LICENSE)
